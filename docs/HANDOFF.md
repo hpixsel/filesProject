@@ -277,7 +277,7 @@ session reads.
     name, then the longest extension). Drawn with `img` (colour), in the
     list and the grid; Windows' own icons for programs and shortcuts
     still win. Light-mode variants are not used.
-21. **After v0.10.0 (branch `unslop-fixes`, from a design review):** a
+21. **v0.10.1 (branch `unslop-fixes`, from a design review):** a
     folder that fails to open clears the list and says why in it (it used
     to keep the last folder's rows under the new address); empty folders,
     an empty Recycle Bin and an empty search say so (`render_empty`);
