@@ -283,6 +283,21 @@ fn place_name(p: &Path) -> String {
     }
 }
 
+/// A column's width: the one the user dragged, else the default.
+fn base_width(col: Col, cx: &App) -> f32 {
+    let default = match col {
+        Col::Name => 440.,
+        Col::Size => 110.,
+        Col::Origin => 320.,
+        Col::Modified | Col::Type => 160.,
+    };
+    crate::prefs::get(cx)
+        .widths
+        .iter()
+        .find(|(n, _)| n == col.key())
+        .map_or(default, |(_, w)| *w)
+}
+
 /// A column of the file list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Col {
@@ -308,16 +323,22 @@ impl Col {
 }
 
 /// Windows' type name for an item ("JPG File"), asked once per extension.
+/// The extension as Windows sees it: after the last dot, so ".gitignore"
+/// is "gitignore" (Rust's `extension()` gives none, which made it share a
+/// type with "LICENSE").
+fn type_key(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default()
+}
+
 fn type_of(item: &Item) -> String {
     static NAMES: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
         std::sync::LazyLock::new(Default::default);
     let key = if item.is_dir && item.link.is_none() {
         "<folder>".to_string()
     } else {
-        item.path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
+        type_key(&item.name)
     };
     let mut names = NAMES.lock().unwrap();
     names
@@ -654,6 +675,10 @@ pub struct Listing {
     found: bool,
     /// The column order chosen in the header (kept across folders).
     sort: (SortBy, bool),
+    /// Why the folder could not be listed; shown in place of the rows.
+    error: Option<SharedString>,
+    /// The list area's width in px, measured as it paints.
+    width: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 impl Listing {
@@ -677,6 +702,22 @@ impl Listing {
             cols.push(Col::Origin);
         }
         cols
+    }
+
+    /// The saved name width, narrowed to what the pane leaves after the
+    /// other columns (not below 160 px).
+    fn name_width(&self, cx: &App) -> f32 {
+        let wanted = base_width(Col::Name, cx);
+        let others: f32 = self
+            .cols(cx)
+            .into_iter()
+            .filter(|c| *c != Col::Name)
+            .map(|c| base_width(c, cx))
+            .sum();
+        match self.width.get() {
+            0. => wanted, // not measured yet
+            w => wanted.min(w - others - 16.).max(160.),
+        }
     }
 
     fn col(&self, ix: usize, cx: &App) -> Col {
@@ -715,35 +756,31 @@ impl TableDelegate for Listing {
             _ => ColumnSort::Default,
         };
         let col = self.col(col_ix, cx);
-        // A width the user dragged, else the default.
-        let saved = crate::prefs::get(cx)
-            .widths
-            .iter()
-            .find(|(n, _)| n == col.key())
-            .map(|(_, w)| *w);
-        let width = |default: f32| px(saved.unwrap_or(default));
+        let width = px(base_width(col, cx));
         match col {
+            // The name gives up width in a narrow pane, so the other
+            // columns stay in view.
             Col::Name => Column::new("name", tr!("Name", "Nazwa"))
-                .width(width(440.))
+                .width(px(self.name_width(cx)))
                 .sort(sort(SortBy::Name)),
             Col::Size => Column::new("size", tr!("Size", "Rozmiar"))
-                .width(width(110.))
+                .width(width)
                 .sort(sort(SortBy::Size)),
             Col::Modified if self.place == Place::RecycleBin => {
-                Column::new("modified", tr!("Deleted", "Usunięto")).width(width(160.))
+                Column::new("modified", tr!("Deleted", "Usunięto")).width(width)
             }
             Col::Modified => Column::new("modified", tr!("Modified", "Zmodyfikowano"))
-                .width(width(160.))
+                .width(width)
                 .sort(sort(SortBy::Modified)),
             Col::Type => Column::new("type", tr!("Type", "Typ"))
-                .width(width(160.))
+                .width(width)
                 .sort(sort(SortBy::Type)),
             Col::Origin if self.found => {
-                Column::new("origin", tr!("Location", "Lokalizacja")).width(width(320.))
+                Column::new("origin", tr!("Location", "Lokalizacja")).width(width)
             }
             Col::Origin => {
                 Column::new("origin", tr!("Original location", "Oryginalna lokalizacja"))
-                    .width(width(320.))
+                    .width(width)
             }
         }
     }
@@ -772,6 +809,34 @@ impl TableDelegate for Listing {
         self.anchor = None;
         cx.notify();
     }
+    /// No rows: why the folder could not be listed, or that it is empty.
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let text = match (&self.error, self.place) {
+            (Some(e), _) => e.clone(),
+            (None, Place::RecycleBin) => tr!("The Recycle Bin is empty", "Kosz jest pusty").into(),
+            (None, _) if self.all.is_empty() => {
+                tr!("This folder is empty", "Ten folder jest pusty").into()
+            }
+            (None, _) => tr!(
+                "Nothing matches the search",
+                "Nic nie pasuje do wyszukiwania"
+            )
+            .into(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .text_color(cx.theme().muted_foreground)
+            .child(text)
+    }
+
     fn render_tr(
         &mut self,
         row_ix: usize,
@@ -909,17 +974,20 @@ impl TableDelegate for Listing {
                     .h_flex()
                     .gap_2()
                     .when(is_cut(&item.path), |d| d.opacity(0.5))
-                    .child(match own {
-                        Some(picture) => img(ImageSource::Render(picture))
-                            .size_4()
-                            .into_any_element(),
-                        None if crate::prefs::get(cx).material_icons => {
-                            img(crate::assets::material_icon(&item.name, item.is_dir))
+                    // A long name truncates; the icon keeps its size.
+                    .child(
+                        div().flex_shrink_0().child(match own {
+                            Some(picture) => img(ImageSource::Render(picture))
                                 .size_4()
-                                .into_any_element()
-                        }
-                        None => icon.text_color(color).into_any_element(),
-                    });
+                                .into_any_element(),
+                            None if crate::prefs::get(cx).material_icons => {
+                                img(crate::assets::material_icon(&item.name, item.is_dir))
+                                    .size_4()
+                                    .into_any_element()
+                            }
+                            None => icon.text_color(color).into_any_element(),
+                        }),
+                    );
                 match &self.renaming {
                     Some((path, input)) if *path == item.path => {
                         let me = self.explorer.clone();
@@ -955,7 +1023,7 @@ impl TableDelegate for Listing {
                                 ),
                         )
                     }
-                    _ => cell.child(item.name.clone()),
+                    _ => cell.child(div().min_w_0().truncate().child(item.name.clone())),
                 }
             }
             Col::Size => {
@@ -1113,6 +1181,8 @@ impl Explorer {
             sort: Default::default(),
             all: Vec::new(),
             found: false,
+            error: None,
+            width: Default::default(),
         };
         // Ctrl/Shift+click is ours (Listing::marked), not the table's single row.
         let table =
@@ -1123,12 +1193,19 @@ impl Explorer {
             match ev {
                 TableEvent::DoubleClickedRow(ix) => this.open_row(*ix, window, cx),
                 // A dragged column width is kept for every list.
+                // Only the dragged one: the others, like a name narrowed to
+                // fit the pane, keep what was saved.
                 TableEvent::ColumnWidthsChanged(widths) => {
-                    let cols = this.table.read(cx).delegate().cols(cx);
-                    let widths: Vec<(String, f32)> = cols
+                    let l = this.table.read(cx).delegate();
+                    let widths: Vec<(String, f32)> = l
+                        .cols(cx)
                         .iter()
                         .zip(widths)
-                        .map(|(c, w)| (c.key().to_string(), f32::from(*w)))
+                        .enumerate()
+                        .filter(|(ix, (_, w))| {
+                            (f32::from(l.column(*ix, cx).width) - f32::from(**w)).abs() > 0.5
+                        })
+                        .map(|(_, (c, w))| (c.key().to_string(), f32::from(*w)))
                         .collect();
                     crate::prefs::set(cx, |s| {
                         for (key, w) in widths {
@@ -1326,6 +1403,7 @@ impl Explorer {
                                 .map(|i| i.path.clone());
                             let l = t.delegate_mut();
                             l.items = items;
+                            l.error = None;
                             l.place = place;
                             l.sizes = sizes;
                             l.icons = icons;
@@ -1368,9 +1446,24 @@ impl Explorer {
                             }
                         }
                     }
+                    // Not the last folder's rows under this folder's address.
                     Err(e) => {
-                        this.status =
-                            tr!("Cannot open folder: {e}", "Nie można otworzyć folderu: {e}").into()
+                        let error: SharedString = tr!(
+                            "Cannot open this folder: {e}",
+                            "Nie można otworzyć tego folderu: {e}"
+                        )
+                        .into();
+                        this.status = tr!("{} items", "Elementów: {}", 0).into();
+                        this.table.update(cx, |t, cx| {
+                            let l = t.delegate_mut();
+                            l.items.clear();
+                            l.all.clear();
+                            l.marked.clear();
+                            l.anchor = None;
+                            l.error = Some(error);
+                            t.refresh(cx);
+                            t.clear_selection(cx);
+                        });
                     }
                 }
                 cx.notify();
@@ -2964,6 +3057,7 @@ impl Render for Explorer {
             .map(|p| p.lock().unwrap().progress.clone());
         let (can_back, can_forward) = (self.history.can_back(), self.history.can_forward());
         let in_bin = Place::of(self.history.current()) == Place::RecycleBin;
+        let bin_empty = in_bin && self.table.read(cx).delegate().items.is_empty();
         let drop_border = cx.theme().drag_border;
 
         let toolbar = div()
@@ -3106,6 +3200,7 @@ impl Render for Explorer {
                     Button::new("restore")
                         .cursor_pointer()
                         .outline()
+                        .disabled(bin_empty)
                         .label(tr!("Restore", "Przywróć"))
                         .on_click(cx.listener(|this, _, w, cx| this.restore_sel(w, cx))),
                 )
@@ -3113,6 +3208,7 @@ impl Render for Explorer {
                     Button::new("empty-bin")
                         .cursor_pointer()
                         .outline()
+                        .disabled(bin_empty)
                         .label(tr!("Empty Recycle Bin", "Opróżnij kosz"))
                         .on_click(cx.listener(|this, _, w, cx| this.empty_bin(w, cx))),
                 )
@@ -3314,10 +3410,39 @@ impl Render for Explorer {
                                 } else if self.grid {
                                     self.grid_view(cx).into_any_element()
                                 } else {
-                                    DataTable::new(&self.table)
-                                        .with_size(theme::table_size())
-                                        // The frame around the list is the border.
-                                        .bordered(false)
+                                    // Its width narrows the name column in a narrow pane.
+                                    let width = self.table.read(cx).delegate().width.clone();
+                                    let me = cx.weak_entity();
+                                    div()
+                                        .size_full()
+                                        .relative()
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, cx| {
+                                                    let w = f32::from(bounds.size.width);
+                                                    if (w - width.get()).abs() > 1. {
+                                                        width.set(w);
+                                                        cx.defer(move |cx| {
+                                                            let _ = me.update(cx, |this, cx| {
+                                                                this.table.update(cx, |t, cx| {
+                                                                    t.refresh(cx);
+                                                                    cx.notify()
+                                                                })
+                                                            });
+                                                        });
+                                                    }
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .size_full(),
+                                        )
+                                        .child(
+                                            DataTable::new(&self.table)
+                                                .with_size(theme::table_size())
+                                                // The frame around the list is the border.
+                                                .bordered(false),
+                                        )
                                         .into_any_element()
                                 },
                             ))
@@ -3354,6 +3479,13 @@ impl Render for Explorer {
 #[cfg(test)]
 mod tests {
     use super::icon_kind;
+
+    #[test]
+    fn type_keys() {
+        assert_eq!(super::type_key(".gitignore"), "gitignore");
+        assert_eq!(super::type_key("LICENSE"), "");
+        assert_eq!(super::type_key("a.tar.GZ"), "gz");
+    }
 
     #[test]
     fn bad_names() {

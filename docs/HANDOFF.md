@@ -277,7 +277,20 @@ session reads.
     name, then the longest extension). Drawn with `img` (colour), in the
     list and the grid; Windows' own icons for programs and shortcuts
     still win. Light-mode variants are not used.
-21. **Next:** the remaining M0 checks (CUJ 6, Q6, G2 typeperf, Q1) and
+21. **After v0.10.0 (branch `unslop-fixes`, from a design review):** a
+    folder that fails to open clears the list and says why in it (it used
+    to keep the last folder's rows under the new address); empty folders,
+    an empty Recycle Bin and an empty search say so (`render_empty`);
+    Restore / Empty are disabled on an empty bin; the name column narrows
+    to what the pane leaves (`Listing::name_width`, measured by a canvas)
+    and only a dragged column's width is saved; names truncate, icons keep
+    their size; ".gitignore" no longer shares a type with "LICENSE"
+    (`type_key`). Light mode: window background 0.88 opaque (was 0.6, which
+    turned mid-gray over the acrylic), secondary text L 0.33, and the
+    accent darkened until it reaches 3:1 (`theme::contrast`); measured
+    5.4:1 text and 3.4:1 icons. Not done (left as suggestions): keyboard
+    focus and screen-reader names for tabs, sidebar and crumbs.
+22. **Next:** the remaining M0 checks (CUJ 6, Q6, G2 typeperf, Q1) and
     whatever the owner finds at work.
 
 ## Open questions
