@@ -35,6 +35,23 @@ pub fn accent(s: &Settings) -> Hsla {
     }
 }
 
+/// WCAG contrast ratio of two opaque colours.
+fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let lum = |c: Hsla| {
+        let c = c.to_rgb();
+        let f = |v: f32| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
 /// Applies the mode, the density, and a palette derived from the accent's
 /// hue and saturation. Only the window background is translucent, so the
 /// blurred backdrop shows through without alphas stacking up.
@@ -54,16 +71,24 @@ pub fn apply(s: &Settings, cx: &mut App) {
     let l = |d: f32, li: f32| if dark { d } else { li };
     let t = &mut theme.colors;
 
-    t.background = c(0.14, l(0.07, 0.97), l(0.55, 0.6));
+    // Light needs a nearly opaque window: over a dark wallpaper's blur a
+    // thinner one turns mid-gray and text drops under 4.5:1.
+    t.background = c(0.14, l(0.07, 0.97), l(0.55, 0.88));
     t.foreground = c(0.10, l(0.94, 0.13), 1.);
     t.muted = c(0.12, l(0.15, 0.93), 1.);
-    t.muted_foreground = c(0.08, l(0.64, 0.42), 1.);
+    t.muted_foreground = c(0.08, l(0.64, 0.33), 1.);
     t.secondary = c(0.12, l(0.17, 0.93), 0.9);
     t.border = c(0.14, l(0.21, 0.87), 1.);
     t.input = c(0.14, l(0.24, 0.84), 1.);
     t.popover = c(0.14, l(0.11, 0.99), 0.98);
 
-    let primary = c(0.85, l(0.62, 0.52), 1.);
+    // Light: darkened until icons in the accent reach 3:1 on the background
+    // (about L 0.86 once the acrylic blends in),
+    // since bright hues (yellow, lime) need far more than blue.
+    let mut primary = c(0.85, l(0.62, 0.52), 1.);
+    while !dark && primary.l > 0.2 && contrast(primary, hsla(0., 0., 0.86, 1.)) < 3. {
+        primary.l -= 0.02;
+    }
     t.primary = primary;
     t.primary_hover = c(0.85, l(0.68, 0.47), 1.);
     t.primary_active = c(0.85, l(0.56, 0.42), 1.);
@@ -104,4 +129,19 @@ pub fn apply(s: &Settings, cx: &mut App) {
     theme.font_family = "Segoe UI Variable Text".into();
     theme.font_size = px(s.fonts[s.density]);
     ROWS.store(s.density, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contrast;
+    use gpui_kit::hsla;
+
+    #[test]
+    fn contrast_ratio() {
+        let (black, white) = (hsla(0., 0., 0., 1.), hsla(0., 0., 1., 1.));
+        assert!((contrast(black, white) - 21.).abs() < 0.1);
+        assert!((contrast(white, white) - 1.).abs() < 0.01);
+        // Lime at the old light-mode lightness was under 3:1 on near-white.
+        assert!(contrast(hsla(74. / 360., 0.72, 0.52, 1.), hsla(0., 0., 0.94, 1.)) < 3.);
+    }
 }
