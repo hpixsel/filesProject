@@ -1846,6 +1846,7 @@ impl Explorer {
         typed.push_str(&ch.to_lowercase());
         *at = std::time::Instant::now();
         let prefix = typed.clone();
+        let (grid, grid_scroll) = (self.grid, self.grid_scroll.clone());
         self.table.update(cx, |t, cx| {
             let items = &t.delegate().items;
             if let Some(ix) = items
@@ -1854,6 +1855,9 @@ impl Explorer {
             {
                 t.set_selected_row(ix, cx);
                 t.scroll_to_row(ix, cx);
+                if grid {
+                    grid_scroll.scroll_to_item(ix + 1); // child 0 is the width canvas
+                }
             }
         });
     }
@@ -1861,6 +1865,13 @@ impl Explorer {
     /// Windows' icons for `paths`, a few at a time off the UI thread, each
     /// batch shown as it arrives. A newer folder has its own `icons`.
     /// The list or the thumbnail grid (for photos).
+    /// The grid draws only rows; an empty, failed or loading folder shows the
+    /// list's own message instead.
+    fn shows_grid(&self, cx: &App) -> bool {
+        let l = self.table.read(cx).delegate();
+        self.grid && l.error.is_none() && !l.items.is_empty()
+    }
+
     /// Tiles per row: a tile is 144 px wide with an 8 px gap, in 8 px of padding.
     fn grid_columns(&self) -> usize {
         ((self.grid_width.get() - 16. + 8.) / 152.).floor().max(1.) as usize
@@ -1891,6 +1902,19 @@ impl Explorer {
     fn toggle_grid(&mut self, _: &ToggleGrid, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.grid = !self.grid;
+        self.preview = None;
+        self.hover_gen += 1;
+        // The list highlights one marked item only as its selected row.
+        self.table.update(cx, |t, cx| {
+            let one = match &t.delegate().marked {
+                m if m.len() == 1 => m.first().copied(),
+                _ => None,
+            };
+            if let Some(ix) = one {
+                t.set_selected_row(ix, cx);
+                t.scroll_to_row(ix, cx);
+            }
+        });
         if self.grid {
             let files: Vec<PathBuf> = self
                 .table
@@ -1909,7 +1933,26 @@ impl Explorer {
     /// Thumbnails (photos, videos, PDFs) for the grid, a few at a time off
     /// the UI thread, shown as they arrive. A newer folder starts a new map.
     fn load_thumbs(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let thumbs: Arc<Mutex<HashMap<PathBuf, Arc<RenderImage>>>> = Default::default();
+        // shortcut: the first 500 files get thumbnails (about 130 MB at most),
+        // in folder order; load what is on screen first, with an LRU, if
+        // bigger photo folders need them.
+        const MAX: usize = 500;
+        // A reload of the same folder keeps what it has (no flash back to
+        // icons); a file edited in place keeps its old picture until then.
+        let kept: HashMap<PathBuf, Arc<RenderImage>> = {
+            let old = self.thumbs.lock().unwrap();
+            paths
+                .iter()
+                .take(MAX)
+                .filter_map(|p| Some((p.clone(), old.get(p)?.clone())))
+                .collect()
+        };
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .take(MAX)
+            .filter(|p| !kept.contains_key(p))
+            .collect();
+        let thumbs = Arc::new(Mutex::new(kept));
         self.thumbs = thumbs.clone();
         cx.spawn_in(window, async move |this, cx| {
             for chunk in paths.chunks(8) {
@@ -2010,9 +2053,66 @@ impl Explorer {
                     .then(|| item.link.clone().unwrap_or_else(|| item.path.clone())),
                 item.path.clone(),
             );
+            // Same as a list row: the name being renamed is a field.
+            let renaming = l
+                .renaming
+                .as_ref()
+                .filter(|(p, _)| *p == item.path)
+                .map(|(_, input)| input.clone());
+            let editing = renaming.is_some();
+            let name: SharedString = item.name.clone().into();
+            let caption = match renaming {
+                Some(input) => div()
+                    .w_full()
+                    .px_1()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(accent)
+                    .bg(cx.theme().background)
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.cancel_rename(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Input::new(&input).appearance(false).small().px_0())
+                    .into_any_element(),
+                None => div()
+                    .id(("tile-name", ix))
+                    .w_full()
+                    .text_center()
+                    .text_sm()
+                    .truncate()
+                    .child(name.clone())
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                    })
+                    .into_any_element(),
+            };
+            // Dragging a selected tile takes the whole selection.
+            let dragged = DraggedFiles {
+                paths: if marked.contains(&ix) {
+                    l.marked_paths()
+                } else {
+                    vec![item.path.clone()]
+                },
+                changed: l.changed.clone(),
+            };
+            // A folder tile takes dropped files.
+            let drop_to = open_dir.clone();
+            let list = l.changed.clone();
+            let over = cx.theme().drag_border.opacity(0.25);
             grid = grid.child(
                 div()
                     .id(("tile", ix))
+                    .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                    .when_some(drop_to, |d, dest| {
+                        d.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(over))
+                            .on_drop(move |d: &DraggedFiles, window, cx| {
+                                drop_files(d, &dest, window, Some(list.clone()), cx);
+                                cx.stop_propagation(); // not into the folder around it too
+                            })
+                    })
                     .w(px(144.))
                     .p_2()
                     .v_flex()
@@ -2031,15 +2131,11 @@ impl Explorer {
                             .when(is_cut(&item.path), |d| d.opacity(0.5))
                             .child(face),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_center()
-                            .text_sm()
-                            .truncate()
-                            .child(item.name.clone()),
-                    )
+                    .child(caption)
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        if editing {
+                            return; // a click in the name field moves its caret
+                        }
                         if e.click_count() >= 2 {
                             return this.open_row(ix, window, cx);
                         }
@@ -2085,11 +2181,19 @@ impl Explorer {
                             });
                             let Some(h) = hwnd(window) else { return };
                             let changed = this.changed.clone();
-                            outside_dispatch(cx, move || {
-                                if let Ok(Picked::Ran) = files_win::shell::context_menu(h, &paths) {
-                                    changed.store(true, Ordering::SeqCst);
+                            // The menu runs its own message loop: outside GPUI's dispatch.
+                            cx.spawn_in(window, async move |this, cx| {
+                                match files_win::shell::context_menu(h, &paths) {
+                                    Ok(Picked::Ran) => changed.store(true, Ordering::SeqCst),
+                                    Ok(Picked::Rename) => {
+                                        let _ = this.update_in(cx, |this, window, cx| {
+                                            this.rename(&Rename, window, cx)
+                                        });
+                                    }
+                                    _ => {}
                                 }
-                            });
+                            })
+                            .detach();
                         }),
                     )
                     .on_mouse_down(
@@ -2554,6 +2658,7 @@ impl Explorer {
         let pane = div()
             .id("preview-pane")
             .w(px(300.))
+            .max_w(relative(0.5))
             .h_full()
             .flex_shrink_0()
             .border_l_1()
@@ -2878,7 +2983,16 @@ impl Explorer {
         if self.table.read(cx).delegate().renaming.is_some() {
             return; // that Enter confirms the new name
         }
-        if let Some(ix) = self.table.read(cx).selected_row() {
+        let table = self.table.read(cx);
+        // The grid's selection is `marked` (its arrows and clicks), not the table's row.
+        let ix = match self.grid {
+            true => table
+                .delegate()
+                .anchor
+                .filter(|a| table.delegate().marked.contains(a)),
+            false => None,
+        };
+        if let Some(ix) = ix.or(table.selected_row()) {
             self.open_row(ix, window, cx);
         }
     }
@@ -3479,8 +3593,8 @@ impl Render for Explorer {
                     // rounded, so its header would stick out of round corners.
                     .map(|s| {
                         let r = cx.theme().radius_lg;
-                        let grid = self.grid && self.table.read(cx).delegate().error.is_none();
-                        if grid || Place::of(self.history.current()) == Place::ThisPc {
+                        if self.shows_grid(cx) || Place::of(self.history.current()) == Place::ThisPc
+                        {
                             s.rounded(r)
                         } else {
                             s.rounded_b(r)
@@ -3521,9 +3635,7 @@ impl Render for Explorer {
                             .child(div().flex_1().min_w_0().h_full().child(
                                 if Place::of(self.history.current()) == Place::ThisPc {
                                     self.this_pc_view(cx).into_any_element()
-                                } else if self.grid
-                                    && self.table.read(cx).delegate().error.is_none()
-                                {
+                                } else if self.shows_grid(cx) {
                                     self.grid_view(cx).into_any_element()
                                 } else {
                                     // Its width narrows the name column in a narrow pane.
