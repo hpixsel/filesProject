@@ -1366,6 +1366,8 @@ impl Explorer {
                 let l = t.delegate_mut();
                 l.items.clear();
                 l.all.clear();
+                l.found = false;
+                l.renaming = None;
                 l.error = None;
                 l.denied = None;
                 l.marked.clear();
@@ -1374,6 +1376,9 @@ impl Explorer {
                 t.refresh(cx);
                 t.clear_selection(cx);
             });
+            // A hover preview of an old row would float over the empty list.
+            self.preview = None;
+            self.hover_gen += 1;
         }
         if self.loaded != dir && self.search.take().is_some() {
             self.focus.focus(window, cx);
