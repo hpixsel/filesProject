@@ -1143,7 +1143,8 @@ pub struct Explorer {
     /// Background folder-size scan of the current folder.
     scan: Option<SizeScan>,
     /// Set when a paste stopped because files already exist; asks what to do.
-    conflict: Option<(SharedString, PathBuf)>,
+    /// The message, the paste's folder and the clipboard copy it was about.
+    conflict: Option<(SharedString, PathBuf, u32)>,
     changed: Arc<AtomicBool>,
     /// Outcome of a file operation finished on another thread.
     thread_notice: Arc<Mutex<Option<String>>>,
@@ -1167,6 +1168,9 @@ pub struct Explorer {
     loaded: PathBuf,
     /// Counts `load` calls; a listing applies only if no newer one started.
     load_gen: u64,
+    /// A listing is on its way; a change on disk waits for it (or a folder
+    /// that changes faster than it lists would reload for ever).
+    loading: bool,
     /// Stops a search in subfolders that is still running.
     search_stop: Arc<AtomicBool>,
     /// Watches the folder on disk; `dirty` is set when it changes.
@@ -1320,6 +1324,7 @@ impl Explorer {
             search: None,
             loaded: PathBuf::new(),
             load_gen: 0,
+            loading: false,
             search_stop: Default::default(),
             watch: None,
             dirty: Default::default(),
@@ -1351,11 +1356,15 @@ impl Explorer {
         self.search_stop.store(true, Ordering::SeqCst);
         // Opening another folder shows all of it; a reload of this one keeps the filter.
         if self.loaded != dir {
-            // The last folder's error (and its elevation button) is not this one's.
-            self.table.update(cx, |t, _| {
+            // The last folder's error, button and selection are not this one's
+            // (Delete while a slow folder loads must not hit the old files).
+            self.table.update(cx, |t, cx| {
                 let l = t.delegate_mut();
                 l.error = None;
                 l.denied = None;
+                l.marked.clear();
+                l.anchor = None;
+                t.clear_selection(cx);
             });
         }
         if self.loaded != dir && self.search.take().is_some() {
@@ -1372,7 +1381,10 @@ impl Explorer {
         // or an older reload of this one).
         self.load_gen += 1;
         let load_gen = self.load_gen;
+        self.loading = true;
         self.watch = None;
+        // Its own flag: a watcher of a load left behind cannot ask for a reload.
+        self.dirty = Default::default();
         if place == Place::ThisPc {
             // The hidden table must not keep the last folder's selection, or
             // Delete here would act on files nobody can see.
@@ -1392,6 +1404,7 @@ impl Explorer {
                     if this.load_gen != load_gen {
                         return;
                     }
+                    this.loading = false;
                     this.status = tr!("{} items", "Elementów: {}", drives.len()).into();
                     this.drives = drives;
                     cx.notify();
@@ -1420,6 +1433,7 @@ impl Explorer {
                 if this.load_gen != load_gen {
                     return;
                 }
+                this.loading = false;
                 this.watch = watch;
                 match listed {
                     Ok(items) => {
@@ -2874,7 +2888,19 @@ impl Explorer {
     fn start(&mut self, flag: Option<&'static str>, cx: &mut Context<Self>) {
         // A conflict answer goes to the folder the paste was asked for.
         let dir = match (flag, self.conflict.take()) {
-            (Some(_), Some((_, dir))) => dir,
+            (Some(_), Some((_, dir, copy))) => {
+                // Replace on files copied after the question was asked: ask again.
+                if copy != files_win::fileop::clipboard_sequence() {
+                    self.notice = tr!(
+                        "The clipboard changed; paste again.",
+                        "Schowek się zmienił; wklej ponownie."
+                    )
+                    .into();
+                    cx.notify();
+                    return;
+                }
+                dir
+            }
             _ => self.history.current().to_path_buf(),
         };
         if self.paste.is_some() {
@@ -2913,6 +2939,7 @@ impl Explorer {
         // Not while search results from subfolders are shown.
         if self.last_reload.elapsed() > Duration::from_secs(1)
             && !self.table.read(cx).delegate().found
+            && !self.loading
             && self.dirty.swap(false, Ordering::SeqCst)
         {
             self.load(window, cx);
@@ -2942,7 +2969,8 @@ impl Explorer {
                 4 => tr!("The clipboard holds no files. Copy files (Ctrl+C) in Explorer or in the RDP session first.", "Schowek nie zawiera plików. Najpierw skopiuj pliki (Ctrl+C) w Eksploratorze lub w sesji RDP.").into(),
                 // rdppaste exit code 5: files already exist, nothing written.
                 5 => {
-                    self.conflict = Some((message.into(), dir));
+                    let copy = files_win::fileop::clipboard_sequence();
+                    self.conflict = Some((message.into(), dir, copy));
                     SharedString::default()
                 }
                 _ => tr!("Paste failed: {message}", "Wklejanie nie powiodło się: {message}").into(),
@@ -3332,7 +3360,7 @@ impl Render for Explorer {
                         .on_click(cx.listener(|this, _, _, _| this.cancel_paste())),
                 );
         }
-        if let Some((message, _)) = self.conflict.clone() {
+        if let Some((message, ..)) = self.conflict.clone() {
             // rdppaste says "<n> file(s) already exist".
             let count = message.split(' ').next().unwrap_or_default();
             let choice = |id: &'static str, label: String, flag: &'static str| {
