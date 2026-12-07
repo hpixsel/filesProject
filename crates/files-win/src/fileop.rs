@@ -268,15 +268,10 @@ pub fn transfer_now(
     mv: bool,
     progress: Option<&Arc<OpProgress>>,
 ) -> Result<()> {
-    let dest = item(dest)?;
     // A copy into the folder it comes from is a duplicate ("Name - Copy");
     // elsewhere Windows asks about names already taken.
-    let duplicate = !mv
-        && source_folder(items).is_some_and(|f| {
-            // SAFETY: two valid shell items.
-            let order = unsafe { f.Compare(&dest, SICHINT_CANONICAL.0 as u32) };
-            order == Ok(0)
-        });
+    let duplicate = !mv && comes_from(items, dest);
+    let dest = item(dest)?;
     let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
     if duplicate {
         flags |= FOF_RENAMEONCOLLISION;
@@ -295,6 +290,15 @@ pub fn transfer_now(
 }
 
 /// The folder holding the first of `items` (shell items or a data object).
+/// `items` (an `IDataObject` or `IShellItemArray`) come from folder `dir`.
+pub(crate) fn comes_from(items: &windows::core::IUnknown, dir: &Path) -> bool {
+    let (Some(f), Ok(dir)) = (source_folder(items), item(dir)) else {
+        return false;
+    };
+    // SAFETY: two valid shell items.
+    (unsafe { f.Compare(&dir, SICHINT_CANONICAL.0 as u32) }) == Ok(0)
+}
+
 fn source_folder(items: &windows::core::IUnknown) -> Option<IShellItem> {
     // SAFETY: COM calls on this thread's apartment.
     unsafe {

@@ -8,9 +8,9 @@ use windows::Win32::Foundation::{HWND, POINTL};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop, DROPEFFECT, DROPEFFECT_COPY,
-    DROPEFFECT_MOVE,
+    DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
-use windows::Win32::System::SystemServices::{MK_SHIFT, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 
 type OnDrop = Box<dyn Fn(crate::Result<()>)>;
 
@@ -66,10 +66,15 @@ impl IDropTarget_Impl for DropTarget_Impl {
         unsafe { *eff = if mv { DROPEFFECT_MOVE } else { DROPEFFECT_COPY } };
         let Some(data) = data else { return Ok(()) };
         let dir = self.dir.lock().unwrap().clone();
-        let r = data
-            .cast::<IUnknown>()
-            .map_err(crate::Error::Win)
-            .and_then(|items| crate::fileop::transfer_now(self.window, &items, &dir, mv, None));
+        let items: IUnknown = data.cast()?;
+        // Like Explorer: dropped back into the folder it came from is nothing,
+        // unless Ctrl asks for a duplicate.
+        if keys.0 & MK_CONTROL.0 == 0 && crate::fileop::comes_from(&items, &dir) {
+            // SAFETY: as above.
+            unsafe { *eff = DROPEFFECT_NONE };
+            return Ok(());
+        }
+        let r = crate::fileop::transfer_now(self.window, &items, &dir, mv, None);
         (self.on_drop)(r);
         Ok(())
     }
