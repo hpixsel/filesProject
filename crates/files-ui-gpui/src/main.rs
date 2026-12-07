@@ -75,6 +75,14 @@ fn log_panics() {
     }));
 }
 
+/// Started with `--admin <folder>` (elevated, from "Open as administrator"):
+/// one tab, and the normal window's saved tabs are neither read nor written.
+static ADMIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn admin() -> bool {
+    ADMIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn main() {
     log_panics();
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -86,6 +94,12 @@ fn main() {
     if after_update {
         args.remove(0);
     }
+    // An elevated window for one folder the user may not read; see `ADMIN`.
+    if args.first().is_some_and(|a| a == "--admin") {
+        args.remove(0);
+        ADMIN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let admin = admin();
     // After an update the saved tabs already hold its folder.
     let explicit = !args.is_empty() && !after_update;
     let start = args
@@ -107,7 +121,7 @@ fn main() {
     };
 
     // Already running: the folder opens as a tab there.
-    if !after_update && files_win::instance::send(&start) {
+    if !after_update && !admin && files_win::instance::send(&start) {
         return;
     }
     // Folders from later `files <folder>` calls; checked on the pipe thread,
@@ -118,7 +132,9 @@ fn main() {
             let _ = folders.send(dir);
         }
     };
-    if after_update {
+    if admin {
+        // `files <folder>` keeps going to the normal window.
+    } else if after_update {
         // The old window still holds the pipe for a moment.
         std::thread::spawn(move || {
             let on_dir = std::sync::Arc::new(on_dir);

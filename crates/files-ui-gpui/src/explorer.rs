@@ -677,6 +677,9 @@ pub struct Listing {
     sort: (SortBy, bool),
     /// Why the folder could not be listed; shown in place of the rows.
     error: Option<SharedString>,
+    /// A folder Windows refused to list (no permission): offered in an
+    /// elevated window.
+    denied: Option<PathBuf>,
     /// The list area's width in px, measured as it paints.
     width: std::rc::Rc<std::cell::Cell<f32>>,
 }
@@ -827,14 +830,31 @@ impl TableDelegate for Listing {
             )
             .into(),
         };
+        let admin = self.denied.clone().map(|dir| {
+            Button::new("as-admin")
+                .small()
+                .label(tr!("Open as administrator", "Otwórz jako administrator"))
+                .on_click(move |_, window, _| {
+                    let (Some(h), Ok(exe)) = (hwnd(window), std::env::current_exe()) else {
+                        return;
+                    };
+                    // `main` mends a trailing `\"` (it arrives as `"`).
+                    let arg = format!("--admin \"{}\"", dir.display());
+                    if let Err(e) = files_win::shell::run_as_admin(h, &exe, &arg) {
+                        eprintln!("run as administrator: {e}"); // UAC declined
+                    }
+                })
+        });
         div()
             .size_full()
-            .flex()
+            .v_flex()
+            .gap_3()
             .items_center()
             .justify_center()
             .p_4()
             .text_color(cx.theme().muted_foreground)
             .child(text)
+            .children(admin)
     }
 
     fn render_tr(
@@ -1182,6 +1202,7 @@ impl Explorer {
             all: Vec::new(),
             found: false,
             error: None,
+            denied: None,
             width: Default::default(),
         };
         // Ctrl/Shift+click is ours (Listing::marked), not the table's single row.
@@ -1234,7 +1255,7 @@ impl Explorer {
                     cx.notify();
                 }
                 if let InputEvent::PressEnter { .. } = ev {
-                    let typed = PathBuf::from(input.read(cx).value().trim());
+                    let typed = PathBuf::from(files_app::expand_env(input.read(cx).value().trim()));
                     if typed.is_dir() || places::is_place(&typed) {
                         this.editing_address = false;
                         this.focus.focus(window, cx);
@@ -1404,6 +1425,7 @@ impl Explorer {
                             let l = t.delegate_mut();
                             l.items = items;
                             l.error = None;
+                            l.denied = None;
                             l.place = place;
                             l.sizes = sizes;
                             l.icons = icons;
@@ -1461,6 +1483,9 @@ impl Explorer {
                             l.marked.clear();
                             l.anchor = None;
                             l.error = Some(error);
+                            l.denied = (e.kind() == std::io::ErrorKind::PermissionDenied
+                                && !crate::admin())
+                            .then(|| this.current_dir().to_path_buf());
                             t.refresh(cx);
                             t.clear_selection(cx);
                         });

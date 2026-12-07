@@ -28,14 +28,33 @@ fn hwnd(raw: isize) -> HWND {
 
 /// Opens `path` with its default program, like a double click in Explorer.
 pub fn open(window: isize, path: &Path) -> crate::Result<()> {
+    execute(window, windows::core::w!("open"), path, PCWSTR::null())
+}
+
+/// Starts `exe` with `args` elevated; Windows asks the user (UAC).
+pub fn run_as_admin(window: isize, exe: &Path, args: &str) -> crate::Result<()> {
+    execute(
+        window,
+        windows::core::w!("runas"),
+        exe,
+        &HSTRING::from(args),
+    )
+}
+
+fn execute(
+    window: isize,
+    verb: PCWSTR,
+    path: &Path,
+    args: impl windows::core::Param<PCWSTR>,
+) -> crate::Result<()> {
     let file = HSTRING::from(path.as_os_str());
-    // SAFETY: both strings are valid for the call.
+    // SAFETY: all strings are valid for the call.
     let r = unsafe {
         ShellExecuteW(
             hwnd(window),
-            windows::core::w!("open"),
+            verb,
             &file,
-            PCWSTR::null(),
+            args,
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )

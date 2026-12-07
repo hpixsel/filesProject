@@ -131,8 +131,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let saved = prefs::get(cx)
-            .restore_tabs
+        let saved = (prefs::get(cx).restore_tabs && !crate::admin())
             .then(|| session::file().and_then(|f| session::load(&f)))
             .flatten();
         let (panes, active_pane) = match &saved {
@@ -272,6 +271,9 @@ impl Workspace {
     }
 
     fn save_session(&self, cx: &App) {
+        if crate::admin() {
+            return;
+        }
         let s = session::Session {
             panes: self
                 .panes
@@ -1149,11 +1151,10 @@ impl Workspace {
             .flex_row()
             .items_center()
             .gap_1()
+            .w_full()
             .overflow_x_scroll()
             .track_scroll(&pane.scroll)
-            .when(style == 2, |s| {
-                s.p_0p5().rounded(radius).bg(t.muted).w_full()
-            });
+            .when(style == 2, |s| s.p_0p5().rounded(radius).bg(t.muted));
         for (tab_ix, tab) in pane.tabs.iter().enumerate() {
             let on = tab_ix == pane.active;
             let group: SharedString = format!("tab-{pane_ix}-{tab_ix}").into();
@@ -1250,6 +1251,24 @@ impl Workspace {
                     ),
             );
         }
+        // Like a browser: double-clicking the free strip opens a new tab.
+        bar = bar.child(
+            div()
+                .id(("tabs-free", pane_ix))
+                .flex_1()
+                .min_w(px(40.))
+                .h_8()
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    if e.click_count() >= 2 {
+                        let dir = this.panes[pane_ix]
+                            .current()
+                            .read(cx)
+                            .current_dir()
+                            .to_path_buf();
+                        this.add_tab(dir, pane_ix, window, cx);
+                    }
+                })),
+        );
         let drop_bg = cx.theme().drag_border.opacity(0.15);
         let border = if focused {
             cx.theme().primary
