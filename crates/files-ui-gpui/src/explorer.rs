@@ -69,7 +69,8 @@ impl EventEmitter<OpenInNewTab> for Explorer {}
 /// Files dragged inside the window, and their drag image.
 #[derive(Clone)]
 pub struct DraggedFiles {
-    paths: Vec<PathBuf>,
+    /// Shared: every selected grid tile carries the same list.
+    paths: Arc<[PathBuf]>,
     /// The source list, reloaded once a move has taken them away.
     changed: Arc<AtomicBool>,
 }
@@ -677,6 +678,11 @@ pub struct Listing {
     sort: (SortBy, bool),
     /// Why the folder could not be listed; shown in place of the rows.
     error: Option<SharedString>,
+    /// A folder Windows refused to list (no permission): offered in an
+    /// elevated window.
+    denied: Option<PathBuf>,
+    /// Rows cleared for a folder still listing: no "empty" text yet.
+    waiting: bool,
     /// The list area's width in px, measured as it paints.
     width: std::rc::Rc<std::cell::Cell<f32>>,
 }
@@ -817,6 +823,7 @@ impl TableDelegate for Listing {
     ) -> impl IntoElement {
         let text = match (&self.error, self.place) {
             (Some(e), _) => e.clone(),
+            (None, _) if self.waiting => SharedString::default(),
             (None, Place::RecycleBin) => tr!("The Recycle Bin is empty", "Kosz jest pusty").into(),
             (None, _) if self.all.is_empty() => {
                 tr!("This folder is empty", "Ten folder jest pusty").into()
@@ -827,14 +834,34 @@ impl TableDelegate for Listing {
             )
             .into(),
         };
+        let admin = self.denied.clone().map(|dir| {
+            Button::new("as-admin")
+                .small()
+                .label(tr!("Open as administrator", "Otwórz jako administrator"))
+                .on_click(move |_, window, cx| {
+                    let (Some(h), Ok(exe)) = (hwnd(window), std::env::current_exe()) else {
+                        return;
+                    };
+                    // `main` mends a trailing `\"` (it arrives as `"`).
+                    let arg = format!("--admin \"{}\"", dir.display());
+                    // UAC runs a modal loop: not inside GPUI's dispatch.
+                    outside_dispatch(cx, move || {
+                        if let Err(e) = files_win::shell::run_as_admin(h, &exe, &arg) {
+                            eprintln!("run as administrator: {e}"); // UAC declined
+                        }
+                    });
+                })
+        });
         div()
             .size_full()
-            .flex()
+            .v_flex()
+            .gap_3()
             .items_center()
             .justify_center()
             .p_4()
             .text_color(cx.theme().muted_foreground)
             .child(text)
+            .children(admin)
     }
 
     fn render_tr(
@@ -859,13 +886,22 @@ impl TableDelegate for Listing {
                 .map(|i| vec![i.path.clone()])
                 .unwrap_or_default()
         };
-        let row = row.on_drag(
-            DraggedFiles {
-                paths: dragged,
-                changed: self.changed.clone(),
-            },
-            |d, _, _, cx| cx.new(|_| d.clone()),
-        );
+        // Not the row being renamed: dragging there selects text.
+        let editing = self
+            .renaming
+            .as_ref()
+            .zip(self.items.get(row_ix))
+            .is_some_and(|((p, _), i)| *p == i.path);
+        let changed = self.changed.clone();
+        let row = row.when(!editing, |row| {
+            row.on_drag(
+                DraggedFiles {
+                    paths: dragged.into(),
+                    changed,
+                },
+                |d, _, _, cx| cx.new(|_| d.clone()),
+            )
+        });
         // A folder row takes dropped files.
         let row = match self.items.get(row_ix).filter(|i| i.is_dir) {
             Some(dir) => {
@@ -1101,11 +1137,17 @@ fn is_cut(path: &Path) -> bool {
 /// State shared with the thread that reads the child `rdppaste`.
 #[derive(Default)]
 struct Paste {
+    /// Where it pastes; a conflict answer pastes there, wherever the view is now.
+    dir: PathBuf,
     progress: Progress,
     result: Option<(i32, String)>,
     /// Dropping it closes the child's stdin, which the protocol treats as cancel.
     stdin: Option<ChildStdin>,
 }
+
+/// A grid picture and the file's modified time it was made for.
+/// `None`: Windows had no picture for it (not asked again until it changes).
+type Thumb = (Option<std::time::SystemTime>, Option<Arc<RenderImage>>);
 
 pub struct Explorer {
     history: History,
@@ -1118,7 +1160,8 @@ pub struct Explorer {
     /// Background folder-size scan of the current folder.
     scan: Option<SizeScan>,
     /// Set when a paste stopped because files already exist; asks what to do.
-    conflict: Option<SharedString>,
+    /// The message, the paste's folder and the clipboard copy it was about.
+    conflict: Option<(SharedString, PathBuf, u32)>,
     changed: Arc<AtomicBool>,
     /// Outcome of a file operation finished on another thread.
     thread_notice: Arc<Mutex<Option<String>>>,
@@ -1140,6 +1183,11 @@ pub struct Explorer {
     search: Option<Entity<InputState>>,
     /// The folder the list shows; a different one closes the search.
     loaded: PathBuf,
+    /// Counts `load` calls; a listing applies only if no newer one started.
+    load_gen: u64,
+    /// A listing is on its way; a change on disk waits for it (or a folder
+    /// that changes faster than it lists would reload for ever).
+    loading: bool,
     /// Stops a search in subfolders that is still running.
     search_stop: Arc<AtomicBool>,
     /// Watches the folder on disk; `dirty` is set when it changes.
@@ -1155,7 +1203,8 @@ pub struct Explorer {
     /// The grid's width in px, measured as it paints.
     grid_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// Thumbnails for the grid, filled in the background per folder.
-    thumbs: Arc<Mutex<HashMap<PathBuf, Arc<RenderImage>>>>,
+    /// Grid pictures with the file's modified time they were made for.
+    thumbs: Arc<Mutex<HashMap<PathBuf, Thumb>>>,
     /// The hover preview on screen, and a counter that drops stale ones.
     preview: Option<Preview>,
     hover_gen: usize,
@@ -1182,6 +1231,8 @@ impl Explorer {
             all: Vec::new(),
             found: false,
             error: None,
+            denied: None,
+            waiting: false,
             width: Default::default(),
         };
         // Ctrl/Shift+click is ours (Listing::marked), not the table's single row.
@@ -1234,19 +1285,22 @@ impl Explorer {
                     cx.notify();
                 }
                 if let InputEvent::PressEnter { .. } = ev {
-                    let typed = PathBuf::from(input.read(cx).value().trim());
-                    if typed.is_dir() || places::is_place(&typed) {
+                    let mut typed = files_app::expand_env(input.read(cx).value().trim());
+                    // `%SystemDrive%` is `C:`, which means C's current folder, not its root.
+                    if typed.len() == 2 && typed.ends_with(':') {
+                        typed.push('\\');
+                    }
+                    // No `is_dir` check here: an offline share would freeze the
+                    // window; `load` lists off the UI thread and shows why it failed.
+                    // Relative text would resolve against the process's folder.
+                    if Path::new(&typed).is_absolute() || places::is_place(Path::new(&typed)) {
                         this.editing_address = false;
                         this.focus.focus(window, cx);
-                        this.history.go(typed);
+                        this.history.go(PathBuf::from(typed));
                         this.load(window, cx);
-                    } else {
-                        this.status = tr!(
-                            "Not a folder: {}",
-                            "To nie jest folder: {}",
-                            typed.display()
-                        )
-                        .into();
+                    } else if !typed.is_empty() {
+                        this.status =
+                            tr!("Not a folder: {}", "To nie jest folder: {}", typed).into();
                         cx.notify();
                     }
                 }
@@ -1288,6 +1342,8 @@ impl Explorer {
             editing_address: false,
             search: None,
             loaded: PathBuf::new(),
+            load_gen: 0,
+            loading: false,
             search_stop: Default::default(),
             watch: None,
             dirty: Default::default(),
@@ -1318,6 +1374,27 @@ impl Explorer {
         // A new folder ends a running search in subfolders.
         self.search_stop.store(true, Ordering::SeqCst);
         // Opening another folder shows all of it; a reload of this one keeps the filter.
+        if self.loaded != dir {
+            // The last folder's rows are not this one's: while a slow folder
+            // loads, no key, click or menu may act on the old files.
+            self.table.update(cx, |t, cx| {
+                let l = t.delegate_mut();
+                l.items.clear();
+                l.all.clear();
+                l.found = false;
+                l.renaming = None;
+                l.error = None;
+                l.denied = None;
+                l.marked.clear();
+                l.anchor = None;
+                l.waiting = true;
+                t.refresh(cx);
+                t.clear_selection(cx);
+            });
+            // A hover preview of an old row would float over the empty list.
+            self.preview = None;
+            self.hover_gen += 1;
+        }
         if self.loaded != dir && self.search.take().is_some() {
             self.focus.focus(window, cx);
         }
@@ -1328,13 +1405,14 @@ impl Explorer {
             .map(|i| i.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
         self.last_reload = std::time::Instant::now();
-        // Reloads when the folder changes on disk (folders only, not places).
-        self.watch = (place == Place::Folder)
-            .then(|| {
-                let dirty = self.dirty.clone();
-                files_win::watch::watch(&dir, move || dirty.store(true, Ordering::SeqCst)).ok()
-            })
-            .flatten();
+        // Only the newest load may show its result (a slow folder left meanwhile,
+        // or an older reload of this one).
+        self.load_gen += 1;
+        let load_gen = self.load_gen;
+        self.loading = true;
+        self.watch = None;
+        // Its own flag: a watcher of a load left behind cannot ask for a reload.
+        self.dirty = Default::default();
         if place == Place::ThisPc {
             // The hidden table must not keep the last folder's selection, or
             // Delete here would act on files nobody can see.
@@ -1351,6 +1429,10 @@ impl Explorer {
             cx.spawn_in(window, async move |this, cx| {
                 let drives = task.await;
                 let _ = this.update(cx, |this, cx| {
+                    if this.load_gen != load_gen {
+                        return;
+                    }
+                    this.loading = false;
                     this.status = tr!("{} items", "Elementów: {}", drives.len()).into();
                     this.drives = drives;
                     cx.notify();
@@ -1361,10 +1443,26 @@ impl Explorer {
         }
         self.shown_hidden = crate::prefs::get(cx).show_hidden;
         let show_hidden = self.shown_hidden;
-        let task = cx.background_spawn(async move { list(&dir, show_hidden) });
+        let asked = dir.clone();
+        let dirty = self.dirty.clone();
+        let task = cx.background_spawn(async move {
+            // Reloads when the folder changes on disk. Made here, not on the UI
+            // thread: on an offline share it waits out the network timeout.
+            let watch = (place == Place::Folder)
+                .then(|| {
+                    files_win::watch::watch(&dir, move || dirty.store(true, Ordering::SeqCst)).ok()
+                })
+                .flatten();
+            (list(&dir, show_hidden), watch)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let listed = task.await;
+            let (listed, watch) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.load_gen != load_gen {
+                    return;
+                }
+                this.loading = false;
+                this.watch = watch;
                 match listed {
                     Ok(items) => {
                         this.status = tr!("{} items", "Elementów: {}", items.len()).into();
@@ -1386,10 +1484,10 @@ impl Explorer {
                             Default::default();
                         this.load_icons(wants, icons.clone(), window, cx);
                         if this.grid {
-                            let files: Vec<PathBuf> = items
+                            let files: Vec<(PathBuf, Option<std::time::SystemTime>)> = items
                                 .iter()
                                 .filter(|i| !i.is_dir)
-                                .map(|i| i.path.clone())
+                                .map(|i| (i.path.clone(), i.modified))
                                 .collect();
                             this.load_thumbs(files, window, cx);
                         }
@@ -1404,6 +1502,8 @@ impl Explorer {
                             let l = t.delegate_mut();
                             l.items = items;
                             l.error = None;
+                            l.denied = None;
+                            l.waiting = false;
                             l.place = place;
                             l.sizes = sizes;
                             l.icons = icons;
@@ -1436,10 +1536,18 @@ impl Explorer {
                         if let Some(new) = rename.clone().or(this.reveal.take()) {
                             let items = &this.table.read(cx).delegate().items;
                             if let Some(ix) = items.iter().position(|i| i.path == new) {
+                                // `marked` at once: the table's SelectRow event comes
+                                // after `rename` has read the selection.
                                 this.table.update(cx, |t, cx| {
+                                    let l = t.delegate_mut();
+                                    l.marked = [ix].into();
+                                    l.anchor = Some(ix);
                                     t.set_selected_row(ix, cx);
                                     t.scroll_to_row(ix, cx);
                                 });
+                                if this.grid {
+                                    this.grid_scroll.scroll_to_item(ix + 1);
+                                }
                                 if rename.is_some() {
                                     this.rename(&Rename, window, cx);
                                 }
@@ -1461,6 +1569,10 @@ impl Explorer {
                             l.marked.clear();
                             l.anchor = None;
                             l.error = Some(error);
+                            l.waiting = false;
+                            l.denied = (e.kind() == std::io::ErrorKind::PermissionDenied
+                                && !crate::admin())
+                            .then(|| asked.clone());
                             t.refresh(cx);
                             t.clear_selection(cx);
                         });
@@ -1757,6 +1869,7 @@ impl Explorer {
         typed.push_str(&ch.to_lowercase());
         *at = std::time::Instant::now();
         let prefix = typed.clone();
+        let (grid, grid_scroll) = (self.grid, self.grid_scroll.clone());
         self.table.update(cx, |t, cx| {
             let items = &t.delegate().items;
             if let Some(ix) = items
@@ -1765,6 +1878,9 @@ impl Explorer {
             {
                 t.set_selected_row(ix, cx);
                 t.scroll_to_row(ix, cx);
+                if grid {
+                    grid_scroll.scroll_to_item(ix + 1); // child 0 is the width canvas
+                }
             }
         });
     }
@@ -1772,6 +1888,13 @@ impl Explorer {
     /// Windows' icons for `paths`, a few at a time off the UI thread, each
     /// batch shown as it arrives. A newer folder has its own `icons`.
     /// The list or the thumbnail grid (for photos).
+    /// The grid draws only rows; an empty, failed or loading folder shows the
+    /// list's own message instead.
+    fn shows_grid(&self, cx: &App) -> bool {
+        let l = self.table.read(cx).delegate();
+        self.grid && l.error.is_none() && !l.items.is_empty()
+    }
+
     /// Tiles per row: a tile is 144 px wide with an 8 px gap, in 8 px of padding.
     fn grid_columns(&self) -> usize {
         ((self.grid_width.get() - 16. + 8.) / 152.).floor().max(1.) as usize
@@ -1802,15 +1925,28 @@ impl Explorer {
     fn toggle_grid(&mut self, _: &ToggleGrid, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.grid = !self.grid;
+        self.preview = None;
+        self.hover_gen += 1;
+        // The list highlights one marked item only as its selected row.
+        self.table.update(cx, |t, cx| {
+            let one = match &t.delegate().marked {
+                m if m.len() == 1 => m.first().copied(),
+                _ => None,
+            };
+            if let Some(ix) = one {
+                t.set_selected_row(ix, cx);
+                t.scroll_to_row(ix, cx);
+            }
+        });
         if self.grid {
-            let files: Vec<PathBuf> = self
+            let files: Vec<(PathBuf, Option<std::time::SystemTime>)> = self
                 .table
                 .read(cx)
                 .delegate()
                 .items
                 .iter()
                 .filter(|i| !i.is_dir)
-                .map(|i| i.path.clone())
+                .map(|i| (i.path.clone(), i.modified))
                 .collect();
             self.load_thumbs(files, window, cx);
         }
@@ -1819,8 +1955,30 @@ impl Explorer {
 
     /// Thumbnails (photos, videos, PDFs) for the grid, a few at a time off
     /// the UI thread, shown as they arrive. A newer folder starts a new map.
-    fn load_thumbs(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let thumbs: Arc<Mutex<HashMap<PathBuf, Arc<RenderImage>>>> = Default::default();
+    fn load_thumbs(
+        &mut self,
+        files: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // shortcut: the first 500 files get thumbnails (about 130 MB at most),
+        // in folder order; load what is on screen first, with an LRU, if
+        // bigger photo folders need them.
+        const MAX: usize = 500;
+        // A reload of the same folder keeps pictures of unchanged files (no
+        // flash back to icons); an edited file gets a new one.
+        let mut kept = HashMap::new();
+        let mut paths = Vec::new();
+        let old = self.thumbs.lock().unwrap().clone();
+        for (p, modified) in files.into_iter().take(MAX) {
+            match old.get(&p) {
+                Some(t) if t.0 == modified => {
+                    kept.insert(p, t.clone());
+                }
+                _ => paths.push((p, modified)),
+            }
+        }
+        let thumbs = Arc::new(Mutex::new(kept));
         self.thumbs = thumbs.clone();
         cx.spawn_in(window, async move |this, cx| {
             for chunk in paths.chunks(8) {
@@ -1829,13 +1987,13 @@ impl Explorer {
                     .background_spawn(async move {
                         chunk
                             .into_iter()
-                            .filter_map(|p| {
+                            .map(|(p, modified)| {
                                 let pic = shell_picture(&p, 256, true).or_else(|| {
                                     has_own_icon(&p)
                                         .then(|| shell_picture(&p, 96, false))
                                         .flatten()
                                 });
-                                pic.map(|i| (p, i))
+                                (p, (modified, pic))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -1875,6 +2033,7 @@ impl Explorer {
         } else {
             l.marked.clone()
         };
+        let selection: Arc<[PathBuf]> = l.marked_paths().into();
         let thumbs = self.thumbs.lock().unwrap();
         let icons = l.icons.lock().unwrap();
         let material = crate::prefs::get(cx).material_icons;
@@ -1902,6 +2061,7 @@ impl Explorer {
         for (ix, item) in l.items.iter().enumerate() {
             let picture = thumbs
                 .get(&item.path)
+                .and_then(|t| t.1.as_ref())
                 .or_else(|| icons.get(&item.path))
                 .cloned();
             let (icon, color) = item_icon(item, accent, muted);
@@ -1921,9 +2081,69 @@ impl Explorer {
                     .then(|| item.link.clone().unwrap_or_else(|| item.path.clone())),
                 item.path.clone(),
             );
+            // Same as a list row: the name being renamed is a field.
+            let renaming = l
+                .renaming
+                .as_ref()
+                .filter(|(p, _)| *p == item.path)
+                .map(|(_, input)| input.clone());
+            let editing = renaming.is_some();
+            let name: SharedString = item.name.clone().into();
+            let caption = match renaming {
+                Some(input) => div()
+                    .w_full()
+                    .px_1()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(accent)
+                    .bg(cx.theme().background)
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.cancel_rename(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Input::new(&input).appearance(false).small().px_0())
+                    .into_any_element(),
+                None => div()
+                    .id(("tile-name", ix))
+                    .w_full()
+                    .text_center()
+                    .text_sm()
+                    .truncate()
+                    .child(name.clone())
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                    })
+                    .into_any_element(),
+            };
+            // Dragging a selected tile takes the whole selection.
+            let dragged = DraggedFiles {
+                paths: if marked.contains(&ix) {
+                    selection.clone()
+                } else {
+                    Arc::from([item.path.clone()])
+                },
+                changed: l.changed.clone(),
+            };
+            // A folder tile takes dropped files.
+            let drop_to = open_dir.clone();
+            let list = l.changed.clone();
+            let over = cx.theme().drag_border.opacity(0.25);
             grid = grid.child(
                 div()
                     .id(("tile", ix))
+                    // Not while its name is edited: that drag selects text.
+                    .when(!editing, |d| {
+                        d.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                    })
+                    .when_some(drop_to, |d, dest| {
+                        d.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(over))
+                            .on_drop(move |d: &DraggedFiles, window, cx| {
+                                drop_files(d, &dest, window, Some(list.clone()), cx);
+                                cx.stop_propagation(); // not into the folder around it too
+                            })
+                    })
                     .w(px(144.))
                     .p_2()
                     .v_flex()
@@ -1942,15 +2162,11 @@ impl Explorer {
                             .when(is_cut(&item.path), |d| d.opacity(0.5))
                             .child(face),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_center()
-                            .text_sm()
-                            .truncate()
-                            .child(item.name.clone()),
-                    )
+                    .child(caption)
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        if editing {
+                            return; // a click in the name field moves its caret
+                        }
                         if e.click_count() >= 2 {
                             return this.open_row(ix, window, cx);
                         }
@@ -1992,15 +2208,24 @@ impl Explorer {
                                 if !l.marked.contains(&ix) {
                                     l.marked = [ix].into();
                                 }
+                                l.anchor = Some(ix); // Enter after the menu opens this tile
                                 l.row_menu.store(true, Ordering::SeqCst);
                             });
                             let Some(h) = hwnd(window) else { return };
                             let changed = this.changed.clone();
-                            outside_dispatch(cx, move || {
-                                if let Ok(Picked::Ran) = files_win::shell::context_menu(h, &paths) {
-                                    changed.store(true, Ordering::SeqCst);
+                            // The menu runs its own message loop: outside GPUI's dispatch.
+                            cx.spawn_in(window, async move |this, cx| {
+                                match files_win::shell::context_menu(h, &paths) {
+                                    Ok(Picked::Ran) => changed.store(true, Ordering::SeqCst),
+                                    Ok(Picked::Rename) => {
+                                        let _ = this.update_in(cx, |this, window, cx| {
+                                            this.rename(&Rename, window, cx)
+                                        });
+                                    }
+                                    _ => {}
                                 }
-                            });
+                            })
+                            .detach();
                         }),
                     )
                     .on_mouse_down(
@@ -2462,11 +2687,15 @@ impl Explorer {
         }
         let t = cx.theme();
         let (muted, border, mono) = (t.muted_foreground, t.border, t.mono_font_family.clone());
+        // At most half of a narrow pane, so the files keep room.
+        let frame = div()
+            .w(px(300.))
+            .max_w(relative(0.5))
+            .h_full()
+            .flex_shrink_0();
         let pane = div()
             .id("preview-pane")
-            .w(px(300.))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .border_l_1()
             .border_color(border)
             .p_3()
@@ -2481,7 +2710,7 @@ impl Explorer {
                 ),
                 n => tr!("{n} items selected", "Zaznaczono: {n}"),
             };
-            return div().child(pane.text_color(muted).child(hint));
+            return frame.child(pane.text_color(muted).child(hint));
         };
         let content = self.pane.as_ref().filter(|p| p.path == item.path);
         let picture = content.and_then(|p| p.picture.clone());
@@ -2507,7 +2736,7 @@ impl Explorer {
                 .child(div().text_xs().text_color(muted).child(label))
                 .child(div().text_sm().child(value))
         };
-        div().child(
+        frame.child(
             pane.children(picture.map(|p| {
                 div().flex().justify_center().child(
                     img(ImageSource::Render(p))
@@ -2789,7 +3018,17 @@ impl Explorer {
         if self.table.read(cx).delegate().renaming.is_some() {
             return; // that Enter confirms the new name
         }
-        if let Some(ix) = self.table.read(cx).selected_row() {
+        let table = self.table.read(cx);
+        // The grid's selection is `marked` (its arrows and clicks), not the table's row.
+        let ix = match self.grid {
+            true => {
+                let m = &table.delegate().marked;
+                let anchor = table.delegate().anchor.filter(|a| m.contains(a));
+                anchor.or_else(|| (m.len() == 1).then(|| m.first().copied()).flatten())
+            }
+            false => None,
+        };
+        if let Some(ix) = ix.or(table.selected_row()) {
             self.open_row(ix, window, cx);
         }
     }
@@ -2812,13 +3051,29 @@ impl Explorer {
     /// `flag` is the conflict choice (`--overwrite`, `--skip`, `--rename`),
     /// or `None` for the first attempt, which stops if files already exist.
     fn start(&mut self, flag: Option<&'static str>, cx: &mut Context<Self>) {
-        self.conflict = None;
+        // A conflict answer goes to the folder the paste was asked for.
+        let dir = match (flag, self.conflict.take()) {
+            (Some(_), Some((_, dir, copy))) => {
+                // Replace on files copied after the question was asked: ask again.
+                if copy != files_win::fileop::clipboard_sequence() {
+                    self.notice = tr!(
+                        "The clipboard changed; paste again.",
+                        "Schowek się zmienił; wklej ponownie."
+                    )
+                    .into();
+                    cx.notify();
+                    return;
+                }
+                dir
+            }
+            _ => self.history.current().to_path_buf(),
+        };
         if self.paste.is_some() {
             self.notice = tr!("A paste is already running.", "Wklejanie już trwa.").into();
             cx.notify();
             return;
         }
-        match start_paste(self.history.current(), flag) {
+        match start_paste(&dir, flag) {
             Ok(state) => {
                 self.paste = Some(state);
                 self.notice = tr!("Pasting…", "Wklejanie…").into();
@@ -2849,6 +3104,7 @@ impl Explorer {
         // Not while search results from subfolders are shown.
         if self.last_reload.elapsed() > Duration::from_secs(1)
             && !self.table.read(cx).delegate().found
+            && !self.loading
             && self.dirty.swap(false, Ordering::SeqCst)
         {
             self.load(window, cx);
@@ -2863,7 +3119,10 @@ impl Explorer {
         let Some(paste) = self.paste.clone() else {
             return;
         };
-        let done = paste.lock().unwrap().result.clone();
+        let (done, dir) = {
+            let p = paste.lock().unwrap();
+            (p.result.clone(), p.dir.clone())
+        };
         if let Some((code, message)) = done {
             self.paste = None;
             // Kept in `notice`, which the folder reload below does not touch.
@@ -2875,7 +3134,10 @@ impl Explorer {
                 4 => tr!("The clipboard holds no files. Copy files (Ctrl+C) in Explorer or in the RDP session first.", "Schowek nie zawiera plików. Najpierw skopiuj pliki (Ctrl+C) w Eksploratorze lub w sesji RDP.").into(),
                 // rdppaste exit code 5: files already exist, nothing written.
                 5 => {
-                    self.conflict = Some(message.into());
+                    // Taken after rdppaste read the clipboard: RDP may count its
+                    // own delayed rendering as a change.
+                    let copy = files_win::fileop::clipboard_sequence();
+                    self.conflict = Some((message.into(), dir, copy));
                     SharedString::default()
                 }
                 _ => tr!("Paste failed: {message}", "Wklejanie nie powiodło się: {message}").into(),
@@ -3012,6 +3274,7 @@ fn start_paste(dir: &Path, flag: Option<&str>) -> std::io::Result<Arc<Mutex<Past
         eprintln!("rdppaste will not stop with the window: {e}");
     }
     let state = Arc::new(Mutex::new(Paste {
+        dir: dir.to_path_buf(),
         stdin: child.stdin.take(),
         ..Paste::default()
     }));
@@ -3264,7 +3527,7 @@ impl Render for Explorer {
                         .on_click(cx.listener(|this, _, _, _| this.cancel_paste())),
                 );
         }
-        if let Some(message) = self.conflict.clone() {
+        if let Some((message, ..)) = self.conflict.clone() {
             // rdppaste says "<n> file(s) already exist".
             let count = message.split(' ').next().unwrap_or_default();
             let choice = |id: &'static str, label: String, flag: &'static str| {
@@ -3366,7 +3629,8 @@ impl Render for Explorer {
                     // rounded, so its header would stick out of round corners.
                     .map(|s| {
                         let r = cx.theme().radius_lg;
-                        if self.grid || Place::of(self.history.current()) == Place::ThisPc {
+                        if self.shows_grid(cx) || Place::of(self.history.current()) == Place::ThisPc
+                        {
                             s.rounded(r)
                         } else {
                             s.rounded_b(r)
@@ -3407,7 +3671,7 @@ impl Render for Explorer {
                             .child(div().flex_1().min_w_0().h_full().child(
                                 if Place::of(self.history.current()) == Place::ThisPc {
                                     self.this_pc_view(cx).into_any_element()
-                                } else if self.grid {
+                                } else if self.shows_grid(cx) {
                                     self.grid_view(cx).into_any_element()
                                 } else {
                                     // Its width narrows the name column in a narrow pane.

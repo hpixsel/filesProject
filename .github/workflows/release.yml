@@ -25,7 +25,13 @@ jobs:
         run: |
           $v = (Select-String -Path crates/files-ui-gpui/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$v" -ne $env:TAG) { throw "tag $env:TAG does not match version v$v" }
-      - run: cargo test --workspace --all-features
+      # No `cargo test`: a tag is pushed only after CI passed on the merged commit.
+      # Dependencies come from the cache CI's `release-cache` job keeps on
+      # main; a tag cannot read a cache another tag saved.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
       - run: cargo build --release --locked -p files-ui-gpui -p rdppaste
       - run: cargo install rsign2 --locked --version 0.6.7
       - name: Checksums and signature

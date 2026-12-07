@@ -21,7 +21,7 @@ use windows::Win32::UI::Shell::{
     IFileOperationProgressSink_Impl, IShellItem, IShellItemArray, SHCreateItemFromParsingName,
     SHCreateShellItemArrayFromDataObject, SHCreateShellItemArrayFromIDLists,
     CFSTR_PREFERREDDROPEFFECT, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
-    FOF_RENAMEONCOLLISION, SICHINT_CANONICAL,
+    FOF_RENAMEONCOLLISION, SICHINT_CANONICAL, SIGDN_FILESYSPATH,
 };
 
 const DROPEFFECT_MOVE: u32 = 2;
@@ -268,15 +268,10 @@ pub fn transfer_now(
     mv: bool,
     progress: Option<&Arc<OpProgress>>,
 ) -> Result<()> {
-    let dest = item(dest)?;
     // A copy into the folder it comes from is a duplicate ("Name - Copy");
     // elsewhere Windows asks about names already taken.
-    let duplicate = !mv
-        && source_folder(items).is_some_and(|f| {
-            // SAFETY: two valid shell items.
-            let order = unsafe { f.Compare(&dest, SICHINT_CANONICAL.0 as u32) };
-            order == Ok(0)
-        });
+    let duplicate = !mv && comes_from(items, dest);
+    let dest = item(dest)?;
     let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
     if duplicate {
         flags |= FOF_RENAMEONCOLLISION;
@@ -294,17 +289,63 @@ pub fn transfer_now(
     Ok(())
 }
 
-/// The folder holding the first of `items` (shell items or a data object).
-fn source_folder(items: &windows::core::IUnknown) -> Option<IShellItem> {
-    // SAFETY: COM calls on this thread's apartment.
+/// Every one of `items` (an `IDataObject` or `IShellItemArray`) lies in
+/// folder `dir`. Path text first; then Windows' own comparison (short 8.3
+/// names, junctions), but not on a network folder: opening it could wait out
+/// an offline share's timeout on the UI thread (drag hover).
+// shortcut: a local link (symlink/junction) into an offline share can still stall the hover; check off the UI thread if that shows up.
+pub(crate) fn comes_from(items: &windows::core::IUnknown, dir: &Path) -> bool {
+    let key = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let text = key(dir);
+    let dir_item = (!is_network(dir)).then(|| item(dir).ok()).flatten();
+    // SAFETY: COM calls on this thread's apartment; the name is freed once read.
     unsafe {
-        let array: IShellItemArray = match items.cast::<IShellItemArray>() {
+        let array = match items.cast::<IShellItemArray>() {
             Ok(a) => a,
-            Err(_) => {
-                SHCreateShellItemArrayFromDataObject(&items.cast::<IDataObject>().ok()?).ok()?
-            }
+            Err(_) => match items
+                .cast::<IDataObject>()
+                .and_then(|d| SHCreateShellItemArrayFromDataObject(&d))
+            {
+                Ok(a) => a,
+                Err(_) => return false,
+            },
         };
-        array.GetItemAt(0).ok()?.GetParent().ok()
+        let n = array.GetCount().unwrap_or(0);
+        n > 0
+            && (0..n).all(|i| {
+                let Ok(it) = array.GetItemAt(i) else {
+                    return false;
+                };
+                let by_text = it.GetDisplayName(SIGDN_FILESYSPATH).is_ok_and(|name| {
+                    let path = name.to_string();
+                    windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as _));
+                    path.is_ok_and(|p| Path::new(&p).parent().is_some_and(|f| key(f) == text))
+                });
+                by_text
+                    || dir_item.as_ref().is_some_and(|d| {
+                        it.GetParent()
+                            .and_then(|f| f.Compare(d, SICHINT_CANONICAL.0 as u32))
+                            == Ok(0)
+                    })
+            })
+    }
+}
+
+/// A UNC path or a mapped network drive (asks Windows, not the server).
+fn is_network(dir: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    match dir.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let root = HSTRING::from(format!("{}:\\", letter as char));
+                // SAFETY: a valid root path string.
+                unsafe { GetDriveTypeW(&root) == DRIVE_REMOTE }
+            }
+            _ => true, // \\server\share and its verbatim forms
+        },
+        _ => false,
     }
 }
 

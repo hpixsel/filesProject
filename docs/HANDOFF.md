@@ -290,8 +290,56 @@ session reads.
     accent darkened until it reaches 3:1 (`theme::contrast`); measured
     5.4:1 text and 3.4:1 icons. Not done (left as suggestions): keyboard
     focus and screen-reader names for tabs, sidebar and crumbs.
-22. **Next:** the remaining M0 checks (CUJ 6, Q6, G2 typeperf, Q1) and
-    whatever the owner finds at work.
+22. **Branch `address-admin-tabs` (council review, 6 rounds):**
+    - The address bar expands `%VAR%` (`files_app::expand_env`), turns a
+      bare `C:` into `C:\` and takes only absolute paths or places. It no
+      longer calls `is_dir` on the UI thread.
+    - An Access-denied folder offers "Open as administrator". It starts
+      `files.exe --admin "<dir>"` through ShellExecute `runas`, outside
+      GPUI dispatch. The elevated window has one tab and is titled
+      "(Administrator)". It skips the instance pipe, saved tabs and the
+      update check.
+    - Double-clicking the free tab strip opens a tab.
+    - `load()` hardening:
+      - `load_gen` drops listings that a newer load superseded.
+      - The folder watcher is created in the background task, so an
+        offline share no longer freezes the UI.
+      - A `loading` flag stops disk-change reloads while a listing is
+        pending, and every load gets its own `dirty` flag.
+      - A folder change clears the rows, selection, error, rename, search
+        columns and hover preview at once (`Listing::waiting` hides the
+        empty text).
+    - RDP: a conflict answer pastes into the folder that paste was started
+      in (`Paste::dir`). It refuses if the clipboard sequence changed. The
+      sequence is taken after rdppaste exits, because RDP's delayed
+      rendering may bump it.
+    - Not tested by hand: the UAC flow, an offline share and RDP conflict
+      answers.
+    - Drag and drop: dropping files back into the folder they came from
+      does nothing (Ctrl still duplicates), like Explorer
+      (`fileop::comes_from`: path text, then `IShellItem::Compare` for
+      local folders only).
+    - Grid (UI council, 4 rounds): Enter, F2/rename in the tile, drag
+      from tiles and drop on folder tiles, type-to-select scroll, empty
+      states, thumbnails reused for unchanged files and capped at 500,
+      preview pane at most half the pane.
+    - Release: `release.yml` no longer runs the tests again and restores
+      the `release` cache that the `release-cache` CI job saves on main.
+    - Not tested by hand: grid interactions and same-folder drops.
+23. **Next:**
+    - Council suggestions not taken in this branch:
+      - poll drives off the UI thread;
+      - grid: Shift+arrows/Home/End/Shift+F10, per-tab grid and preview
+        state, folder thumbnails, virtualization and visible-first
+        thumbnails, tile size following density, retry thumbnail misses
+        on refresh;
+      - a + New tab button;
+      - Ctrl+Z for the last rename or move;
+      - save the session on change;
+      - skip junctions in subfolder search;
+      - `GetAnyOperationsAborted`;
+      - atomic restore from the Recycle Bin.
+    - The remaining M0 checks: CUJ 6, Q6, G2 typeperf and Q1.
 
 ## Open questions
 

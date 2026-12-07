@@ -196,9 +196,41 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// `%TEMP%\x` becomes `C:\Users\..\Temp\x`, like Explorer's address bar.
+/// Unknown names stay as typed.
+pub fn expand_env(s: &str) -> String {
+    let mut parts = s.split('%');
+    let mut out = parts.next().unwrap_or("").to_string();
+    let mut parts = parts.peekable();
+    while let Some(name) = parts.next() {
+        match std::env::var(name) {
+            // A closing `%` follows, so `name` is a variable.
+            Ok(v) if !name.is_empty() && parts.peek().is_some() => {
+                out.push_str(&v);
+                out.push_str(parts.next().unwrap_or(""));
+            }
+            _ => {
+                out.push('%');
+                out.push_str(name);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_env_vars() {
+        let t = std::env::var("TEMP").unwrap();
+        assert_eq!(expand_env("%temp%"), t);
+        assert_eq!(expand_env(r"%TEMP%\x"), format!(r"{t}\x"));
+        assert_eq!(expand_env(r"%NO_SUCH_VAR_X%\a"), r"%NO_SUCH_VAR_X%\a");
+        assert_eq!(expand_env("50% off"), "50% off");
+        assert_eq!(expand_env(r"C:\plain"), r"C:\plain");
+    }
 
     #[test]
     fn lists_folders_first_case_insensitive() {
