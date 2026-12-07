@@ -1146,7 +1146,8 @@ struct Paste {
 }
 
 /// A grid picture and the file's modified time it was made for.
-type Thumb = (Option<std::time::SystemTime>, Arc<RenderImage>);
+/// `None`: Windows had no picture for it (not asked again until it changes).
+type Thumb = (Option<std::time::SystemTime>, Option<Arc<RenderImage>>);
 
 pub struct Explorer {
     history: History,
@@ -1986,13 +1987,13 @@ impl Explorer {
                     .background_spawn(async move {
                         chunk
                             .into_iter()
-                            .filter_map(|(p, modified)| {
+                            .map(|(p, modified)| {
                                 let pic = shell_picture(&p, 256, true).or_else(|| {
                                     has_own_icon(&p)
                                         .then(|| shell_picture(&p, 96, false))
                                         .flatten()
                                 });
-                                pic.map(|i| (p, (modified, i)))
+                                (p, (modified, pic))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -2060,7 +2061,7 @@ impl Explorer {
         for (ix, item) in l.items.iter().enumerate() {
             let picture = thumbs
                 .get(&item.path)
-                .map(|t| &t.1)
+                .and_then(|t| t.1.as_ref())
                 .or_else(|| icons.get(&item.path))
                 .cloned();
             let (icon, color) = item_icon(item, accent, muted);
@@ -2206,8 +2207,8 @@ impl Explorer {
                                 let l = t.delegate_mut();
                                 if !l.marked.contains(&ix) {
                                     l.marked = [ix].into();
-                                    l.anchor = Some(ix);
                                 }
+                                l.anchor = Some(ix); // Enter after the menu opens this tile
                                 l.row_menu.store(true, Ordering::SeqCst);
                             });
                             let Some(h) = hwnd(window) else { return };

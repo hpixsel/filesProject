@@ -1,7 +1,7 @@
 //! Files dropped on the window (from Explorer, NanaZip, 7-Zip…) are copied
 //! into the current folder by Windows' file engine; Shift moves instead.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::core::{implement, IUnknown, Interface, Result};
@@ -20,8 +20,10 @@ struct DropTarget {
     window: isize,
     dir: Arc<Mutex<PathBuf>>,
     on_drop: OnDrop,
-    /// The dragged items already lie in the current folder (set on enter).
-    home: Cell<bool>,
+    /// The folder checked on enter, and whether the dragged items lie in it.
+    home: RefCell<(PathBuf, bool)>,
+    /// The dragged data, for a new check if the folder changed meanwhile.
+    data: RefCell<Option<IUnknown>>,
 }
 
 /// Like Explorer: into the folder they come from is nothing, unless Ctrl
@@ -36,6 +38,23 @@ fn effect(keys: MODIFIERKEYS_FLAGS, home: bool) -> DROPEFFECT {
     }
 }
 
+impl DropTarget {
+    /// The dragged items lie in the current folder; checked again only when
+    /// the folder changed (another tab) since the last check.
+    fn home(&self) -> bool {
+        let dir = self.dir.lock().unwrap().clone();
+        let mut home = self.home.borrow_mut();
+        if home.0 != dir {
+            let data = self.data.borrow();
+            let lies = data
+                .as_ref()
+                .is_some_and(|d| crate::fileop::comes_from(d, &dir));
+            *home = (dir, lies);
+        }
+        home.1
+    }
+}
+
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(
         &self,
@@ -44,23 +63,22 @@ impl IDropTarget_Impl for DropTarget_Impl {
         _: &POINTL,
         eff: *mut DROPEFFECT,
     ) -> Result<()> {
-        let dir = self.dir.lock().unwrap().clone();
-        let home = data
-            .and_then(|d| d.cast::<IUnknown>().ok())
-            .is_some_and(|items| crate::fileop::comes_from(&items, &dir));
-        self.home.set(home);
+        // A new drag: its own check.
+        *self.data.borrow_mut() = data.and_then(|d| d.cast::<IUnknown>().ok());
+        *self.home.borrow_mut() = (PathBuf::new(), false);
         // SAFETY: OLE passes a valid out pointer.
-        unsafe { *eff = effect(keys, home) };
+        unsafe { *eff = effect(keys, self.home()) };
         Ok(())
     }
 
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, _: &POINTL, eff: *mut DROPEFFECT) -> Result<()> {
         // SAFETY: as above.
-        unsafe { *eff = effect(keys, self.home.get()) };
+        unsafe { *eff = effect(keys, self.home()) };
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
+        *self.data.borrow_mut() = None;
         Ok(())
     }
 
@@ -73,7 +91,8 @@ impl IDropTarget_Impl for DropTarget_Impl {
         _: &POINTL,
         eff: *mut DROPEFFECT,
     ) -> Result<()> {
-        let effect = effect(keys, self.home.get());
+        let effect = effect(keys, self.home());
+        *self.data.borrow_mut() = None;
         // SAFETY: as above.
         unsafe { *eff = effect };
         let Some(data) = data else { return Ok(()) };
@@ -102,7 +121,8 @@ pub fn register(
         window,
         dir,
         on_drop: Box::new(on_drop),
-        home: Cell::new(false),
+        home: RefCell::new((PathBuf::new(), false)),
+        data: RefCell::new(None),
     }
     .into();
     // SAFETY: valid window handle owned by this thread.

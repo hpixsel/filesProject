@@ -21,7 +21,7 @@ use windows::Win32::UI::Shell::{
     IFileOperationProgressSink_Impl, IShellItem, IShellItemArray, SHCreateItemFromParsingName,
     SHCreateShellItemArrayFromDataObject, SHCreateShellItemArrayFromIDLists,
     CFSTR_PREFERREDDROPEFFECT, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
-    FOF_RENAMEONCOLLISION, SICHINT_CANONICAL,
+    FOF_RENAMEONCOLLISION, SICHINT_CANONICAL, SIGDN_FILESYSPATH,
 };
 
 const DROPEFFECT_MOVE: u32 = 2;
@@ -290,12 +290,14 @@ pub fn transfer_now(
 }
 
 /// Every one of `items` (an `IDataObject` or `IShellItemArray`) lies in
-/// folder `dir`.
+/// folder `dir`. Path text first; then Windows' own comparison (short 8.3
+/// names, junctions), but not on a network folder: opening it could wait out
+/// an offline share's timeout on the UI thread (drag hover).
 pub(crate) fn comes_from(items: &windows::core::IUnknown, dir: &Path) -> bool {
-    let Ok(dir) = item(dir) else {
-        return false;
-    };
-    // SAFETY: COM calls on this thread's apartment, on valid shell items.
+    let key = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let text = key(dir);
+    let dir_item = (!is_network(dir)).then(|| item(dir).ok()).flatten();
+    // SAFETY: COM calls on this thread's apartment; the name is freed once read.
     unsafe {
         let array = match items.cast::<IShellItemArray>() {
             Ok(a) => a,
@@ -310,12 +312,39 @@ pub(crate) fn comes_from(items: &windows::core::IUnknown, dir: &Path) -> bool {
         let n = array.GetCount().unwrap_or(0);
         n > 0
             && (0..n).all(|i| {
-                array
-                    .GetItemAt(i)
-                    .and_then(|it| it.GetParent())
-                    .and_then(|f| f.Compare(&dir, SICHINT_CANONICAL.0 as u32))
-                    == Ok(0)
+                let Ok(it) = array.GetItemAt(i) else {
+                    return false;
+                };
+                let by_text = it.GetDisplayName(SIGDN_FILESYSPATH).is_ok_and(|name| {
+                    let path = name.to_string();
+                    windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as _));
+                    path.is_ok_and(|p| Path::new(&p).parent().is_some_and(|f| key(f) == text))
+                });
+                by_text
+                    || dir_item.as_ref().is_some_and(|d| {
+                        it.GetParent()
+                            .and_then(|f| f.Compare(d, SICHINT_CANONICAL.0 as u32))
+                            == Ok(0)
+                    })
             })
+    }
+}
+
+/// A UNC path or a mapped network drive (asks Windows, not the server).
+fn is_network(dir: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    match dir.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let root = HSTRING::from(format!("{}:\\", letter as char));
+                // SAFETY: a valid root path string.
+                unsafe { GetDriveTypeW(&root) == DRIVE_REMOTE }
+            }
+            _ => true, // \\server\share and its verbatim forms
+        },
+        _ => false,
     }
 }
 
