@@ -1171,6 +1171,8 @@ pub struct Explorer {
     /// A listing is on its way; a change on disk waits for it (or a folder
     /// that changes faster than it lists would reload for ever).
     loading: bool,
+    /// The folder whose rows the table shows (it lags `history` while loading).
+    listed: PathBuf,
     /// Stops a search in subfolders that is still running.
     search_stop: Arc<AtomicBool>,
     /// Watches the folder on disk; `dirty` is set when it changes.
@@ -1325,6 +1327,7 @@ impl Explorer {
             loaded: PathBuf::new(),
             load_gen: 0,
             loading: false,
+            listed: PathBuf::new(),
             search_stop: Default::default(),
             watch: None,
             dirty: Default::default(),
@@ -1434,6 +1437,7 @@ impl Explorer {
                     return;
                 }
                 this.loading = false;
+                this.listed = asked.clone();
                 this.watch = watch;
                 match listed {
                     Ok(items) => {
@@ -1598,6 +1602,10 @@ impl Explorer {
 
     /// The selected items: the marked rows, or the table's current row.
     fn selected(&self, cx: &App) -> Vec<PathBuf> {
+        // The rows still show the last folder: keys act on nothing until it lists.
+        if self.listed != self.history.current() {
+            return Vec::new();
+        }
         let table = self.table.read(cx);
         let marked = table.delegate().marked_paths();
         if !marked.is_empty() {
@@ -2969,6 +2977,8 @@ impl Explorer {
                 4 => tr!("The clipboard holds no files. Copy files (Ctrl+C) in Explorer or in the RDP session first.", "Schowek nie zawiera plików. Najpierw skopiuj pliki (Ctrl+C) w Eksploratorze lub w sesji RDP.").into(),
                 // rdppaste exit code 5: files already exist, nothing written.
                 5 => {
+                    // Taken after rdppaste read the clipboard: RDP may count its
+                    // own delayed rendering as a change.
                     let copy = files_win::fileop::clipboard_sequence();
                     self.conflict = Some((message.into(), dir, copy));
                     SharedString::default()
