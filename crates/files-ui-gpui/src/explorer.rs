@@ -1124,6 +1124,8 @@ fn is_cut(path: &Path) -> bool {
 /// State shared with the thread that reads the child `rdppaste`.
 #[derive(Default)]
 struct Paste {
+    /// Where it pastes; a conflict answer pastes there, wherever the view is now.
+    dir: PathBuf,
     progress: Progress,
     result: Option<(i32, String)>,
     /// Dropping it closes the child's stdin, which the protocol treats as cancel.
@@ -1141,7 +1143,7 @@ pub struct Explorer {
     /// Background folder-size scan of the current folder.
     scan: Option<SizeScan>,
     /// Set when a paste stopped because files already exist; asks what to do.
-    conflict: Option<SharedString>,
+    conflict: Option<(SharedString, PathBuf)>,
     changed: Arc<AtomicBool>,
     /// Outcome of a file operation finished on another thread.
     thread_notice: Arc<Mutex<Option<String>>>,
@@ -1163,6 +1165,8 @@ pub struct Explorer {
     search: Option<Entity<InputState>>,
     /// The folder the list shows; a different one closes the search.
     loaded: PathBuf,
+    /// Counts `load` calls; a listing applies only if no newer one started.
+    load_gen: u64,
     /// Stops a search in subfolders that is still running.
     search_stop: Arc<AtomicBool>,
     /// Watches the folder on disk; `dirty` is set when it changes.
@@ -1265,11 +1269,16 @@ impl Explorer {
                     }
                     // No `is_dir` check here: an offline share would freeze the
                     // window; `load` lists off the UI thread and shows why it failed.
-                    if !typed.is_empty() {
+                    // Relative text would resolve against the process's folder.
+                    if Path::new(&typed).is_absolute() || places::is_place(Path::new(&typed)) {
                         this.editing_address = false;
                         this.focus.focus(window, cx);
                         this.history.go(PathBuf::from(typed));
                         this.load(window, cx);
+                    } else if !typed.is_empty() {
+                        this.status =
+                            tr!("Not a folder: {}", "To nie jest folder: {}", typed).into();
+                        cx.notify();
                     }
                 }
             },
@@ -1310,6 +1319,7 @@ impl Explorer {
             editing_address: false,
             search: None,
             loaded: PathBuf::new(),
+            load_gen: 0,
             search_stop: Default::default(),
             watch: None,
             dirty: Default::default(),
@@ -1341,8 +1351,12 @@ impl Explorer {
         self.search_stop.store(true, Ordering::SeqCst);
         // Opening another folder shows all of it; a reload of this one keeps the filter.
         if self.loaded != dir {
-            // A paste conflict answered elsewhere would paste into the wrong folder.
-            self.conflict = None;
+            // The last folder's error (and its elevation button) is not this one's.
+            self.table.update(cx, |t, _| {
+                let l = t.delegate_mut();
+                l.error = None;
+                l.denied = None;
+            });
         }
         if self.loaded != dir && self.search.take().is_some() {
             self.focus.focus(window, cx);
@@ -1354,13 +1368,11 @@ impl Explorer {
             .map(|i| i.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
         self.last_reload = std::time::Instant::now();
-        // Reloads when the folder changes on disk (folders only, not places).
-        self.watch = (place == Place::Folder)
-            .then(|| {
-                let dirty = self.dirty.clone();
-                files_win::watch::watch(&dir, move || dirty.store(true, Ordering::SeqCst)).ok()
-            })
-            .flatten();
+        // Only the newest load may show its result (a slow folder left meanwhile,
+        // or an older reload of this one).
+        self.load_gen += 1;
+        let load_gen = self.load_gen;
+        self.watch = None;
         if place == Place::ThisPc {
             // The hidden table must not keep the last folder's selection, or
             // Delete here would act on files nobody can see.
@@ -1377,6 +1389,9 @@ impl Explorer {
             cx.spawn_in(window, async move |this, cx| {
                 let drives = task.await;
                 let _ = this.update(cx, |this, cx| {
+                    if this.load_gen != load_gen {
+                        return;
+                    }
                     this.status = tr!("{} items", "Elementów: {}", drives.len()).into();
                     this.drives = drives;
                     cx.notify();
@@ -1388,14 +1403,24 @@ impl Explorer {
         self.shown_hidden = crate::prefs::get(cx).show_hidden;
         let show_hidden = self.shown_hidden;
         let asked = dir.clone();
-        let task = cx.background_spawn(async move { list(&dir, show_hidden) });
+        let dirty = self.dirty.clone();
+        let task = cx.background_spawn(async move {
+            // Reloads when the folder changes on disk. Made here, not on the UI
+            // thread: on an offline share it waits out the network timeout.
+            let watch = (place == Place::Folder)
+                .then(|| {
+                    files_win::watch::watch(&dir, move || dirty.store(true, Ordering::SeqCst)).ok()
+                })
+                .flatten();
+            (list(&dir, show_hidden), watch)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let listed = task.await;
+            let (listed, watch) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                // A slow folder left meanwhile must not replace the current one.
-                if this.history.current() != asked {
+                if this.load_gen != load_gen {
                     return;
                 }
+                this.watch = watch;
                 match listed {
                     Ok(items) => {
                         this.status = tr!("{} items", "Elementów: {}", items.len()).into();
@@ -2847,13 +2872,17 @@ impl Explorer {
     /// `flag` is the conflict choice (`--overwrite`, `--skip`, `--rename`),
     /// or `None` for the first attempt, which stops if files already exist.
     fn start(&mut self, flag: Option<&'static str>, cx: &mut Context<Self>) {
-        self.conflict = None;
+        // A conflict answer goes to the folder the paste was asked for.
+        let dir = match (flag, self.conflict.take()) {
+            (Some(_), Some((_, dir))) => dir,
+            _ => self.history.current().to_path_buf(),
+        };
         if self.paste.is_some() {
             self.notice = tr!("A paste is already running.", "Wklejanie już trwa.").into();
             cx.notify();
             return;
         }
-        match start_paste(self.history.current(), flag) {
+        match start_paste(&dir, flag) {
             Ok(state) => {
                 self.paste = Some(state);
                 self.notice = tr!("Pasting…", "Wklejanie…").into();
@@ -2898,7 +2927,10 @@ impl Explorer {
         let Some(paste) = self.paste.clone() else {
             return;
         };
-        let done = paste.lock().unwrap().result.clone();
+        let (done, dir) = {
+            let p = paste.lock().unwrap();
+            (p.result.clone(), p.dir.clone())
+        };
         if let Some((code, message)) = done {
             self.paste = None;
             // Kept in `notice`, which the folder reload below does not touch.
@@ -2910,7 +2942,7 @@ impl Explorer {
                 4 => tr!("The clipboard holds no files. Copy files (Ctrl+C) in Explorer or in the RDP session first.", "Schowek nie zawiera plików. Najpierw skopiuj pliki (Ctrl+C) w Eksploratorze lub w sesji RDP.").into(),
                 // rdppaste exit code 5: files already exist, nothing written.
                 5 => {
-                    self.conflict = Some(message.into());
+                    self.conflict = Some((message.into(), dir));
                     SharedString::default()
                 }
                 _ => tr!("Paste failed: {message}", "Wklejanie nie powiodło się: {message}").into(),
@@ -3047,6 +3079,7 @@ fn start_paste(dir: &Path, flag: Option<&str>) -> std::io::Result<Arc<Mutex<Past
         eprintln!("rdppaste will not stop with the window: {e}");
     }
     let state = Arc::new(Mutex::new(Paste {
+        dir: dir.to_path_buf(),
         stdin: child.stdin.take(),
         ..Paste::default()
     }));
@@ -3299,7 +3332,7 @@ impl Render for Explorer {
                         .on_click(cx.listener(|this, _, _, _| this.cancel_paste())),
                 );
         }
-        if let Some(message) = self.conflict.clone() {
+        if let Some((message, _)) = self.conflict.clone() {
             // rdppaste says "<n> file(s) already exist".
             let count = message.split(' ').next().unwrap_or_default();
             let choice = |id: &'static str, label: String, flag: &'static str| {
@@ -3401,7 +3434,8 @@ impl Render for Explorer {
                     // rounded, so its header would stick out of round corners.
                     .map(|s| {
                         let r = cx.theme().radius_lg;
-                        if self.grid || Place::of(self.history.current()) == Place::ThisPc {
+                        let grid = self.grid && self.table.read(cx).delegate().error.is_none();
+                        if grid || Place::of(self.history.current()) == Place::ThisPc {
                             s.rounded(r)
                         } else {
                             s.rounded_b(r)
