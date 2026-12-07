@@ -1,6 +1,7 @@
 //! Files dropped on the window (from Explorer, NanaZip, 7-Zip…) are copied
 //! into the current folder by Windows' file engine; Shift moves instead.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::core::{implement, IUnknown, Interface, Result};
@@ -19,10 +20,16 @@ struct DropTarget {
     window: isize,
     dir: Arc<Mutex<PathBuf>>,
     on_drop: OnDrop,
+    /// The dragged items already lie in the current folder (set on enter).
+    home: Cell<bool>,
 }
 
-fn effect(keys: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
-    if keys.0 & MK_SHIFT.0 != 0 {
+/// Like Explorer: into the folder they come from is nothing, unless Ctrl
+/// asks for a duplicate; Shift moves.
+fn effect(keys: MODIFIERKEYS_FLAGS, home: bool) -> DROPEFFECT {
+    if home && keys.0 & MK_CONTROL.0 == 0 {
+        DROPEFFECT_NONE
+    } else if keys.0 & MK_SHIFT.0 != 0 {
         DROPEFFECT_MOVE
     } else {
         DROPEFFECT_COPY
@@ -32,19 +39,24 @@ fn effect(keys: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(
         &self,
-        _: Option<&IDataObject>,
+        data: Option<&IDataObject>,
         keys: MODIFIERKEYS_FLAGS,
         _: &POINTL,
         eff: *mut DROPEFFECT,
     ) -> Result<()> {
+        let dir = self.dir.lock().unwrap().clone();
+        let home = data
+            .and_then(|d| d.cast::<IUnknown>().ok())
+            .is_some_and(|items| crate::fileop::comes_from(&items, &dir));
+        self.home.set(home);
         // SAFETY: OLE passes a valid out pointer.
-        unsafe { *eff = effect(keys) };
+        unsafe { *eff = effect(keys, home) };
         Ok(())
     }
 
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, _: &POINTL, eff: *mut DROPEFFECT) -> Result<()> {
         // SAFETY: as above.
-        unsafe { *eff = effect(keys) };
+        unsafe { *eff = effect(keys, self.home.get()) };
         Ok(())
     }
 
@@ -61,19 +73,16 @@ impl IDropTarget_Impl for DropTarget_Impl {
         _: &POINTL,
         eff: *mut DROPEFFECT,
     ) -> Result<()> {
-        let mv = effect(keys) == DROPEFFECT_MOVE;
+        let effect = effect(keys, self.home.get());
         // SAFETY: as above.
-        unsafe { *eff = if mv { DROPEFFECT_MOVE } else { DROPEFFECT_COPY } };
+        unsafe { *eff = effect };
         let Some(data) = data else { return Ok(()) };
-        let dir = self.dir.lock().unwrap().clone();
-        let items: IUnknown = data.cast()?;
-        // Like Explorer: dropped back into the folder it came from is nothing,
-        // unless Ctrl asks for a duplicate.
-        if keys.0 & MK_CONTROL.0 == 0 && crate::fileop::comes_from(&items, &dir) {
-            // SAFETY: as above.
-            unsafe { *eff = DROPEFFECT_NONE };
+        if effect == DROPEFFECT_NONE {
             return Ok(());
         }
+        let mv = effect == DROPEFFECT_MOVE;
+        let dir = self.dir.lock().unwrap().clone();
+        let items: IUnknown = data.cast()?;
         let r = crate::fileop::transfer_now(self.window, &items, &dir, mv, None);
         (self.on_drop)(r);
         Ok(())
@@ -93,6 +102,7 @@ pub fn register(
         window,
         dir,
         on_drop: Box::new(on_drop),
+        home: Cell::new(false),
     }
     .into();
     // SAFETY: valid window handle owned by this thread.

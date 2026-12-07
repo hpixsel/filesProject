@@ -289,26 +289,33 @@ pub fn transfer_now(
     Ok(())
 }
 
-/// The folder holding the first of `items` (shell items or a data object).
-/// `items` (an `IDataObject` or `IShellItemArray`) come from folder `dir`.
+/// Every one of `items` (an `IDataObject` or `IShellItemArray`) lies in
+/// folder `dir`.
 pub(crate) fn comes_from(items: &windows::core::IUnknown, dir: &Path) -> bool {
-    let (Some(f), Ok(dir)) = (source_folder(items), item(dir)) else {
+    let Ok(dir) = item(dir) else {
         return false;
     };
-    // SAFETY: two valid shell items.
-    (unsafe { f.Compare(&dir, SICHINT_CANONICAL.0 as u32) }) == Ok(0)
-}
-
-fn source_folder(items: &windows::core::IUnknown) -> Option<IShellItem> {
-    // SAFETY: COM calls on this thread's apartment.
+    // SAFETY: COM calls on this thread's apartment, on valid shell items.
     unsafe {
-        let array: IShellItemArray = match items.cast::<IShellItemArray>() {
+        let array = match items.cast::<IShellItemArray>() {
             Ok(a) => a,
-            Err(_) => {
-                SHCreateShellItemArrayFromDataObject(&items.cast::<IDataObject>().ok()?).ok()?
-            }
+            Err(_) => match items
+                .cast::<IDataObject>()
+                .and_then(|d| SHCreateShellItemArrayFromDataObject(&d))
+            {
+                Ok(a) => a,
+                Err(_) => return false,
+            },
         };
-        array.GetItemAt(0).ok()?.GetParent().ok()
+        let n = array.GetCount().unwrap_or(0);
+        n > 0
+            && (0..n).all(|i| {
+                array
+                    .GetItemAt(i)
+                    .and_then(|it| it.GetParent())
+                    .and_then(|f| f.Compare(&dir, SICHINT_CANONICAL.0 as u32))
+                    == Ok(0)
+            })
     }
 }
 

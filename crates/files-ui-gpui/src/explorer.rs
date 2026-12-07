@@ -69,7 +69,8 @@ impl EventEmitter<OpenInNewTab> for Explorer {}
 /// Files dragged inside the window, and their drag image.
 #[derive(Clone)]
 pub struct DraggedFiles {
-    paths: Vec<PathBuf>,
+    /// Shared: every selected grid tile carries the same list.
+    paths: Arc<[PathBuf]>,
     /// The source list, reloaded once a move has taken them away.
     changed: Arc<AtomicBool>,
 }
@@ -885,13 +886,22 @@ impl TableDelegate for Listing {
                 .map(|i| vec![i.path.clone()])
                 .unwrap_or_default()
         };
-        let row = row.on_drag(
-            DraggedFiles {
-                paths: dragged,
-                changed: self.changed.clone(),
-            },
-            |d, _, _, cx| cx.new(|_| d.clone()),
-        );
+        // Not the row being renamed: dragging there selects text.
+        let editing = self
+            .renaming
+            .as_ref()
+            .zip(self.items.get(row_ix))
+            .is_some_and(|((p, _), i)| *p == i.path);
+        let changed = self.changed.clone();
+        let row = row.when(!editing, |row| {
+            row.on_drag(
+                DraggedFiles {
+                    paths: dragged.into(),
+                    changed,
+                },
+                |d, _, _, cx| cx.new(|_| d.clone()),
+            )
+        });
         // A folder row takes dropped files.
         let row = match self.items.get(row_ix).filter(|i| i.is_dir) {
             Some(dir) => {
@@ -1135,6 +1145,9 @@ struct Paste {
     stdin: Option<ChildStdin>,
 }
 
+/// A grid picture and the file's modified time it was made for.
+type Thumb = (Option<std::time::SystemTime>, Arc<RenderImage>);
+
 pub struct Explorer {
     history: History,
     table: Entity<TableState<Listing>>,
@@ -1189,7 +1202,8 @@ pub struct Explorer {
     /// The grid's width in px, measured as it paints.
     grid_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// Thumbnails for the grid, filled in the background per folder.
-    thumbs: Arc<Mutex<HashMap<PathBuf, Arc<RenderImage>>>>,
+    /// Grid pictures with the file's modified time they were made for.
+    thumbs: Arc<Mutex<HashMap<PathBuf, Thumb>>>,
     /// The hover preview on screen, and a counter that drops stale ones.
     preview: Option<Preview>,
     hover_gen: usize,
@@ -1469,10 +1483,10 @@ impl Explorer {
                             Default::default();
                         this.load_icons(wants, icons.clone(), window, cx);
                         if this.grid {
-                            let files: Vec<PathBuf> = items
+                            let files: Vec<(PathBuf, Option<std::time::SystemTime>)> = items
                                 .iter()
                                 .filter(|i| !i.is_dir)
-                                .map(|i| i.path.clone())
+                                .map(|i| (i.path.clone(), i.modified))
                                 .collect();
                             this.load_thumbs(files, window, cx);
                         }
@@ -1521,10 +1535,18 @@ impl Explorer {
                         if let Some(new) = rename.clone().or(this.reveal.take()) {
                             let items = &this.table.read(cx).delegate().items;
                             if let Some(ix) = items.iter().position(|i| i.path == new) {
+                                // `marked` at once: the table's SelectRow event comes
+                                // after `rename` has read the selection.
                                 this.table.update(cx, |t, cx| {
+                                    let l = t.delegate_mut();
+                                    l.marked = [ix].into();
+                                    l.anchor = Some(ix);
                                     t.set_selected_row(ix, cx);
                                     t.scroll_to_row(ix, cx);
                                 });
+                                if this.grid {
+                                    this.grid_scroll.scroll_to_item(ix + 1);
+                                }
                                 if rename.is_some() {
                                     this.rename(&Rename, window, cx);
                                 }
@@ -1916,14 +1938,14 @@ impl Explorer {
             }
         });
         if self.grid {
-            let files: Vec<PathBuf> = self
+            let files: Vec<(PathBuf, Option<std::time::SystemTime>)> = self
                 .table
                 .read(cx)
                 .delegate()
                 .items
                 .iter()
                 .filter(|i| !i.is_dir)
-                .map(|i| i.path.clone())
+                .map(|i| (i.path.clone(), i.modified))
                 .collect();
             self.load_thumbs(files, window, cx);
         }
@@ -1932,26 +1954,29 @@ impl Explorer {
 
     /// Thumbnails (photos, videos, PDFs) for the grid, a few at a time off
     /// the UI thread, shown as they arrive. A newer folder starts a new map.
-    fn load_thumbs(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_thumbs(
+        &mut self,
+        files: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // shortcut: the first 500 files get thumbnails (about 130 MB at most),
         // in folder order; load what is on screen first, with an LRU, if
         // bigger photo folders need them.
         const MAX: usize = 500;
-        // A reload of the same folder keeps what it has (no flash back to
-        // icons); a file edited in place keeps its old picture until then.
-        let kept: HashMap<PathBuf, Arc<RenderImage>> = {
-            let old = self.thumbs.lock().unwrap();
-            paths
-                .iter()
-                .take(MAX)
-                .filter_map(|p| Some((p.clone(), old.get(p)?.clone())))
-                .collect()
-        };
-        let paths: Vec<PathBuf> = paths
-            .into_iter()
-            .take(MAX)
-            .filter(|p| !kept.contains_key(p))
-            .collect();
+        // A reload of the same folder keeps pictures of unchanged files (no
+        // flash back to icons); an edited file gets a new one.
+        let mut kept = HashMap::new();
+        let mut paths = Vec::new();
+        let old = self.thumbs.lock().unwrap().clone();
+        for (p, modified) in files.into_iter().take(MAX) {
+            match old.get(&p) {
+                Some(t) if t.0 == modified => {
+                    kept.insert(p, t.clone());
+                }
+                _ => paths.push((p, modified)),
+            }
+        }
         let thumbs = Arc::new(Mutex::new(kept));
         self.thumbs = thumbs.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1961,13 +1986,13 @@ impl Explorer {
                     .background_spawn(async move {
                         chunk
                             .into_iter()
-                            .filter_map(|p| {
+                            .filter_map(|(p, modified)| {
                                 let pic = shell_picture(&p, 256, true).or_else(|| {
                                     has_own_icon(&p)
                                         .then(|| shell_picture(&p, 96, false))
                                         .flatten()
                                 });
-                                pic.map(|i| (p, i))
+                                pic.map(|i| (p, (modified, i)))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -2007,6 +2032,7 @@ impl Explorer {
         } else {
             l.marked.clone()
         };
+        let selection: Arc<[PathBuf]> = l.marked_paths().into();
         let thumbs = self.thumbs.lock().unwrap();
         let icons = l.icons.lock().unwrap();
         let material = crate::prefs::get(cx).material_icons;
@@ -2034,6 +2060,7 @@ impl Explorer {
         for (ix, item) in l.items.iter().enumerate() {
             let picture = thumbs
                 .get(&item.path)
+                .map(|t| &t.1)
                 .or_else(|| icons.get(&item.path))
                 .cloned();
             let (icon, color) = item_icon(item, accent, muted);
@@ -2092,9 +2119,9 @@ impl Explorer {
             // Dragging a selected tile takes the whole selection.
             let dragged = DraggedFiles {
                 paths: if marked.contains(&ix) {
-                    l.marked_paths()
+                    selection.clone()
                 } else {
-                    vec![item.path.clone()]
+                    Arc::from([item.path.clone()])
                 },
                 changed: l.changed.clone(),
             };
@@ -2105,7 +2132,10 @@ impl Explorer {
             grid = grid.child(
                 div()
                     .id(("tile", ix))
-                    .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                    // Not while its name is edited: that drag selects text.
+                    .when(!editing, |d| {
+                        d.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                    })
                     .when_some(drop_to, |d, dest| {
                         d.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(over))
                             .on_drop(move |d: &DraggedFiles, window, cx| {
@@ -2176,6 +2206,7 @@ impl Explorer {
                                 let l = t.delegate_mut();
                                 if !l.marked.contains(&ix) {
                                     l.marked = [ix].into();
+                                    l.anchor = Some(ix);
                                 }
                                 l.row_menu.store(true, Ordering::SeqCst);
                             });
@@ -2655,12 +2686,15 @@ impl Explorer {
         }
         let t = cx.theme();
         let (muted, border, mono) = (t.muted_foreground, t.border, t.mono_font_family.clone());
-        let pane = div()
-            .id("preview-pane")
+        // At most half of a narrow pane, so the files keep room.
+        let frame = div()
             .w(px(300.))
             .max_w(relative(0.5))
             .h_full()
-            .flex_shrink_0()
+            .flex_shrink_0();
+        let pane = div()
+            .id("preview-pane")
+            .size_full()
             .border_l_1()
             .border_color(border)
             .p_3()
@@ -2675,7 +2709,7 @@ impl Explorer {
                 ),
                 n => tr!("{n} items selected", "Zaznaczono: {n}"),
             };
-            return div().child(pane.text_color(muted).child(hint));
+            return frame.child(pane.text_color(muted).child(hint));
         };
         let content = self.pane.as_ref().filter(|p| p.path == item.path);
         let picture = content.and_then(|p| p.picture.clone());
@@ -2701,7 +2735,7 @@ impl Explorer {
                 .child(div().text_xs().text_color(muted).child(label))
                 .child(div().text_sm().child(value))
         };
-        div().child(
+        frame.child(
             pane.children(picture.map(|p| {
                 div().flex().justify_center().child(
                     img(ImageSource::Render(p))
@@ -2986,10 +3020,11 @@ impl Explorer {
         let table = self.table.read(cx);
         // The grid's selection is `marked` (its arrows and clicks), not the table's row.
         let ix = match self.grid {
-            true => table
-                .delegate()
-                .anchor
-                .filter(|a| table.delegate().marked.contains(a)),
+            true => {
+                let m = &table.delegate().marked;
+                let anchor = table.delegate().anchor.filter(|a| m.contains(a));
+                anchor.or_else(|| (m.len() == 1).then(|| m.first().copied()).flatten())
+            }
             false => None,
         };
         if let Some(ix) = ix.or(table.selected_row()) {
