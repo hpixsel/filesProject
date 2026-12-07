@@ -241,7 +241,8 @@ impl Workspace {
             bounds: window.window_bounds(),
         };
         // Only the installed copy updates itself; one quiet check per start.
-        if update::is_installed() {
+        // Not the admin window: its restart would drop `--admin`.
+        if update::is_installed() && !crate::admin() {
             let state = this.update.clone();
             std::thread::spawn(move || match update::latest_tag() {
                 Ok(tag) if update::is_newer(&tag, env!("CARGO_PKG_VERSION")) => {
@@ -1259,7 +1260,7 @@ impl Workspace {
                 .min_w(px(40.))
                 .h_8()
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    if e.click_count() >= 2 {
+                    if e.click_count() == 2 {
                         let dir = this.panes[pane_ix]
                             .current()
                             .read(cx)
@@ -1339,7 +1340,12 @@ impl Render for Workspace {
                                 .path("icons/app.svg")
                                 .text_color(cx.theme().primary),
                         )
-                        .child("FilesProject"),
+                        // Same word in Polish; elevated windows must look different.
+                        .child(if crate::admin() {
+                            "FilesProject (Administrator)"
+                        } else {
+                            "FilesProject"
+                        }),
                 )
                 .child(
                     div()

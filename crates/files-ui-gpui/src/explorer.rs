@@ -834,15 +834,18 @@ impl TableDelegate for Listing {
             Button::new("as-admin")
                 .small()
                 .label(tr!("Open as administrator", "Otwórz jako administrator"))
-                .on_click(move |_, window, _| {
+                .on_click(move |_, window, cx| {
                     let (Some(h), Ok(exe)) = (hwnd(window), std::env::current_exe()) else {
                         return;
                     };
                     // `main` mends a trailing `\"` (it arrives as `"`).
                     let arg = format!("--admin \"{}\"", dir.display());
-                    if let Err(e) = files_win::shell::run_as_admin(h, &exe, &arg) {
-                        eprintln!("run as administrator: {e}"); // UAC declined
-                    }
+                    // UAC runs a modal loop: not inside GPUI's dispatch.
+                    outside_dispatch(cx, move || {
+                        if let Err(e) = files_win::shell::run_as_admin(h, &exe, &arg) {
+                            eprintln!("run as administrator: {e}"); // UAC declined
+                        }
+                    });
                 })
         });
         div()
@@ -1255,20 +1258,18 @@ impl Explorer {
                     cx.notify();
                 }
                 if let InputEvent::PressEnter { .. } = ev {
-                    let typed = PathBuf::from(files_app::expand_env(input.read(cx).value().trim()));
-                    if typed.is_dir() || places::is_place(&typed) {
+                    let mut typed = files_app::expand_env(input.read(cx).value().trim());
+                    // `%SystemDrive%` is `C:`, which means C's current folder, not its root.
+                    if typed.len() == 2 && typed.ends_with(':') {
+                        typed.push('\\');
+                    }
+                    // No `is_dir` check here: an offline share would freeze the
+                    // window; `load` lists off the UI thread and shows why it failed.
+                    if !typed.is_empty() {
                         this.editing_address = false;
                         this.focus.focus(window, cx);
-                        this.history.go(typed);
+                        this.history.go(PathBuf::from(typed));
                         this.load(window, cx);
-                    } else {
-                        this.status = tr!(
-                            "Not a folder: {}",
-                            "To nie jest folder: {}",
-                            typed.display()
-                        )
-                        .into();
-                        cx.notify();
                     }
                 }
             },
@@ -1339,6 +1340,10 @@ impl Explorer {
         // A new folder ends a running search in subfolders.
         self.search_stop.store(true, Ordering::SeqCst);
         // Opening another folder shows all of it; a reload of this one keeps the filter.
+        if self.loaded != dir {
+            // A paste conflict answered elsewhere would paste into the wrong folder.
+            self.conflict = None;
+        }
         if self.loaded != dir && self.search.take().is_some() {
             self.focus.focus(window, cx);
         }
@@ -1382,10 +1387,15 @@ impl Explorer {
         }
         self.shown_hidden = crate::prefs::get(cx).show_hidden;
         let show_hidden = self.shown_hidden;
+        let asked = dir.clone();
         let task = cx.background_spawn(async move { list(&dir, show_hidden) });
         cx.spawn_in(window, async move |this, cx| {
             let listed = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // A slow folder left meanwhile must not replace the current one.
+                if this.history.current() != asked {
+                    return;
+                }
                 match listed {
                     Ok(items) => {
                         this.status = tr!("{} items", "Elementów: {}", items.len()).into();
@@ -1485,7 +1495,7 @@ impl Explorer {
                             l.error = Some(error);
                             l.denied = (e.kind() == std::io::ErrorKind::PermissionDenied
                                 && !crate::admin())
-                            .then(|| this.current_dir().to_path_buf());
+                            .then(|| asked.clone());
                             t.refresh(cx);
                             t.clear_selection(cx);
                         });
@@ -3432,7 +3442,9 @@ impl Render for Explorer {
                             .child(div().flex_1().min_w_0().h_full().child(
                                 if Place::of(self.history.current()) == Place::ThisPc {
                                     self.this_pc_view(cx).into_any_element()
-                                } else if self.grid {
+                                } else if self.grid
+                                    && self.table.read(cx).delegate().error.is_none()
+                                {
                                     self.grid_view(cx).into_any_element()
                                 } else {
                                     // Its width narrows the name column in a narrow pane.
