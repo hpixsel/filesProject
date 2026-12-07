@@ -293,6 +293,7 @@ pub fn transfer_now(
 /// folder `dir`. Path text first; then Windows' own comparison (short 8.3
 /// names, junctions), but not on a network folder: opening it could wait out
 /// an offline share's timeout on the UI thread (drag hover).
+// shortcut: a local link (symlink/junction) into an offline share can still stall the hover; check off the UI thread if that shows up.
 pub(crate) fn comes_from(items: &windows::core::IUnknown, dir: &Path) -> bool {
     let key = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
     let text = key(dir);

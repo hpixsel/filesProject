@@ -315,10 +315,25 @@ session reads.
       rendering may bump it.
     - Not tested by hand: the UAC flow, an offline share and RDP conflict
       answers.
+    - Drag and drop: dropping files back into the folder they came from
+      does nothing (Ctrl still duplicates), like Explorer
+      (`fileop::comes_from`: path text, then `IShellItem::Compare` for
+      local folders only).
+    - Grid (UI council, 4 rounds): Enter, F2/rename in the tile, drag
+      from tiles and drop on folder tiles, type-to-select scroll, empty
+      states, thumbnails reused for unchanged files and capped at 500,
+      preview pane at most half the pane.
+    - Release: `release.yml` no longer runs the tests again and restores
+      the `release` cache that the `release-cache` CI job saves on main.
+    - Not tested by hand: grid interactions and same-folder drops.
 23. **Next:**
     - Council suggestions not taken in this branch:
       - poll drives off the UI thread;
-      - grid Enter/F2;
+      - grid: Shift+arrows/Home/End/Shift+F10, per-tab grid and preview
+        state, folder thumbnails, virtualization and visible-first
+        thumbnails, tile size following density, retry thumbnail misses
+        on refresh;
+      - a + New tab button;
       - Ctrl+Z for the last rename or move;
       - save the session on change;
       - skip junctions in subfolder search;
