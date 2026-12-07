@@ -680,6 +680,8 @@ pub struct Listing {
     /// A folder Windows refused to list (no permission): offered in an
     /// elevated window.
     denied: Option<PathBuf>,
+    /// Rows cleared for a folder still listing: no "empty" text yet.
+    waiting: bool,
     /// The list area's width in px, measured as it paints.
     width: std::rc::Rc<std::cell::Cell<f32>>,
 }
@@ -820,6 +822,7 @@ impl TableDelegate for Listing {
     ) -> impl IntoElement {
         let text = match (&self.error, self.place) {
             (Some(e), _) => e.clone(),
+            (None, _) if self.waiting => SharedString::default(),
             (None, Place::RecycleBin) => tr!("The Recycle Bin is empty", "Kosz jest pusty").into(),
             (None, _) if self.all.is_empty() => {
                 tr!("This folder is empty", "Ten folder jest pusty").into()
@@ -1171,8 +1174,6 @@ pub struct Explorer {
     /// A listing is on its way; a change on disk waits for it (or a folder
     /// that changes faster than it lists would reload for ever).
     loading: bool,
-    /// The folder whose rows the table shows (it lags `history` while loading).
-    listed: PathBuf,
     /// Stops a search in subfolders that is still running.
     search_stop: Arc<AtomicBool>,
     /// Watches the folder on disk; `dirty` is set when it changes.
@@ -1216,6 +1217,7 @@ impl Explorer {
             found: false,
             error: None,
             denied: None,
+            waiting: false,
             width: Default::default(),
         };
         // Ctrl/Shift+click is ours (Listing::marked), not the table's single row.
@@ -1327,7 +1329,6 @@ impl Explorer {
             loaded: PathBuf::new(),
             load_gen: 0,
             loading: false,
-            listed: PathBuf::new(),
             search_stop: Default::default(),
             watch: None,
             dirty: Default::default(),
@@ -1359,14 +1360,18 @@ impl Explorer {
         self.search_stop.store(true, Ordering::SeqCst);
         // Opening another folder shows all of it; a reload of this one keeps the filter.
         if self.loaded != dir {
-            // The last folder's error, button and selection are not this one's
-            // (Delete while a slow folder loads must not hit the old files).
+            // The last folder's rows are not this one's: while a slow folder
+            // loads, no key, click or menu may act on the old files.
             self.table.update(cx, |t, cx| {
                 let l = t.delegate_mut();
+                l.items.clear();
+                l.all.clear();
                 l.error = None;
                 l.denied = None;
                 l.marked.clear();
                 l.anchor = None;
+                l.waiting = true;
+                t.refresh(cx);
                 t.clear_selection(cx);
             });
         }
@@ -1437,7 +1442,6 @@ impl Explorer {
                     return;
                 }
                 this.loading = false;
-                this.listed = asked.clone();
                 this.watch = watch;
                 match listed {
                     Ok(items) => {
@@ -1479,6 +1483,7 @@ impl Explorer {
                             l.items = items;
                             l.error = None;
                             l.denied = None;
+                            l.waiting = false;
                             l.place = place;
                             l.sizes = sizes;
                             l.icons = icons;
@@ -1536,6 +1541,7 @@ impl Explorer {
                             l.marked.clear();
                             l.anchor = None;
                             l.error = Some(error);
+                            l.waiting = false;
                             l.denied = (e.kind() == std::io::ErrorKind::PermissionDenied
                                 && !crate::admin())
                             .then(|| asked.clone());
@@ -1602,10 +1608,6 @@ impl Explorer {
 
     /// The selected items: the marked rows, or the table's current row.
     fn selected(&self, cx: &App) -> Vec<PathBuf> {
-        // The rows still show the last folder: keys act on nothing until it lists.
-        if self.listed != self.history.current() {
-            return Vec::new();
-        }
         let table = self.table.read(cx);
         let marked = table.delegate().marked_paths();
         if !marked.is_empty() {
